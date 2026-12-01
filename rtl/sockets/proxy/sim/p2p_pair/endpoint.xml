@@ -1,0 +1,5 @@
+<sld>
+  <accelerator name="p2pprobe" desc="DMA peer socket test" data_size="4" device_id="0a0" hls_tool="rtl" disjoint_dma="1" split_dma_issue="1" disjoint_read_depth="2" disjoint_write_depth="2">
+    <param name="consumer" desc="Select the consumer role" />
+  </accelerator>
+</sld>
