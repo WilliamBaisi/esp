@@ -2372,6 +2372,12 @@ def print_soc_defines(fp, esp_config, soc):
     fp.write("#define SOC_CACHE_EN " + str(soc.cache_en.get()) + "\n")
     fp.write("#define SOC_COHERENCE " + str(1 if esp_config.coherence else 0) + "\n")
 
+    l2_rows = [0] * soc.noc.rows
+    for tile in esp_config.tiles:
+        if tile.type == "acc" and tile.has_l2:
+            l2_rows[tile.row] |= 1 << tile.col
+    fp.write("#define SOC_ACC_L2_ROWS {" + ", ".join(hex(row) for row in l2_rows) + "}\n")
+
     if esp_config.cpu_arch == "leon3":
         fp.write("#define MONITOR_BASE_ADDR 0x80090000\n")
     else:

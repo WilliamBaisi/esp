@@ -93,6 +93,9 @@ int probe(struct esp_device **espdevs, unsigned vendor, unsigned devid, const ch
 unsigned ioread32(struct esp_device *dev, unsigned offset);
 void iowrite32(struct esp_device *dev, unsigned offset, unsigned payload);
 void esp_flush(int coherence);
+/* Before START, match every peer's effective request plane. NONE and FULL with
+ * a private L2 use NoC6; LLC and RECALL use NoC4. Without an LLC all use NONE.
+ * With an LLC, FULL without a private L2 falls back to RECALL. */
 void esp_p2p_init(struct esp_device *dev, struct esp_device *srcs, unsigned nsrcs);
 void esp_set_acc_yx_table(struct esp_device *dev, struct esp_device *srcs, unsigned nsrcs);
 

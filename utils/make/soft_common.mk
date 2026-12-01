@@ -39,7 +39,7 @@ $(SOFT_BUILD)/sysroot/opt/drivers-esp/esp_private_cache.ko: $(SOFT_BUILD)/sysroo
 	@mkdir -p $(SOFT_BUILD)/sysroot/opt/drivers-esp
 	$(QUIET_CP)cp $(BUILD_DRIVERS)/esp_cache/esp_private_cache.ko $@
 
-$(SOFT_BUILD)/sysroot/opt/drivers-esp/esp.ko: $(SOFT_BUILD)/linux-build/vmlinux $(wildcard $(ESP_CORE_PATH)/*.c) $(wildcard $(ESP_CORE_PATH)/*.h) $(wildcard $(DRV_LINUX)/include/*.h)
+$(SOFT_BUILD)/sysroot/opt/drivers-esp/esp.ko: $(ESP_CFG_BUILD)/socmap.vhd $(SOFT_BUILD)/linux-build/vmlinux $(wildcard $(ESP_CORE_PATH)/*.c) $(wildcard $(ESP_CORE_PATH)/*.h) $(wildcard $(DRV_LINUX)/include/*.h)
 	@mkdir -p $(SOFT_BUILD)/sysroot/opt/drivers-esp
 	$(QUIET_MAKE)ARCH=$(ARCH) CROSS_COMPILE=$(CROSS_COMPILE_LINUX) DRIVERS=$(DRV_LINUX) KSRC=$(SOFT_BUILD)/linux-build DESIGN_PATH=$(DESIGN_PATH) $(MAKE) -C $(BUILD_DRIVERS)/esp
 	$(QUIET_CP)cp $(BUILD_DRIVERS)/esp/esp.ko $@

@@ -197,6 +197,8 @@ The local tag family `native-dma/p2p-<stage>` pairs each of nine historical desi
 
 The four producer coherence modes were tested with a protocol-driven peer. At the Stage 2b producer checkpoint a fully coherent receiving socket issued a private-cache write command for a P2P read. The receiver fix selects the NoC queues through the final accepted peer beat. Two generated sockets exercise the physical plane assignments with both cache protocols. A separate socket regression alternates ordinary and peer reads within one invocation under direct and scatter-gather addressing. [Receiver checkpoint and test instructions](p2p_pair/README.md)
 
+The separate software checkpoint `native-dma/p2p-software-check` checks the effective P2P planes of named peers launched together on Linux and documents the corresponding bare-metal rule. [Launch contract and regression](p2p_pair/README.md#checking-a-p2p-launch-in-software)
+
 ## Recoverable implementations and comparison protocol
 
 Use one cumulative feature branch per implementation step. Cut each branch from the preceding accepted checkpoint. Give every accepted RTL revision an annotated tag. Keep tags at their original commits and pin dependent repositories through their ESP gitlinks. Use a separate commit for measurements so a report edit does not change the hardware reference. The stage 1 checkpoint includes its report, and its RTL matches `8cd731442`.

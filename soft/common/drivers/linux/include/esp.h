@@ -17,16 +17,18 @@
     #include <stdint.h>
 #endif /* __KERNEL__ */
 
+#define ESP_DEVNAME_LEN 64
+
 /* embed this struct at the beginning of the access struct */
 struct esp_access {
     contig_khandle_t contig;
     uint8_t run;
     uint8_t p2p_store;
     uint8_t p2p_nsrcs;
-    char p2p_srcs[4][64];
+    char p2p_srcs[4][ESP_DEVNAME_LEN];
     uint8_t p2p_mcast_dests;
     uint8_t ndev_yx_table;
-    char acc_yx_table[14][64];
+    char acc_yx_table[14][ESP_DEVNAME_LEN];
     enum accelerator_coherence coherence;
     unsigned int footprint;
     enum contig_alloc_policy alloc_policy;
@@ -35,8 +37,17 @@ struct esp_access {
     unsigned int reuse_factor;
 };
 
-#define ESP_IOC_RUN   _IO('E', 0)
-#define ESP_IOC_FLUSH _IO('E', 1)
+/* Query one native socket without programming or launching it. */
+struct esp_p2p_mode {
+    uint32_t requested;
+    uint32_t footprint;
+    uint32_t reuse_factor;
+    uint32_t effective;
+};
+
+#define ESP_IOC_P2P_MODE _IOWR('E', 2, struct esp_p2p_mode)
+#define ESP_IOC_RUN      _IO('E', 0)
+#define ESP_IOC_FLUSH    _IO('E', 1)
 
 #ifdef __KERNEL__
 

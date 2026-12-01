@@ -29,6 +29,26 @@ bash rtl/sockets/proxy/sim/p2p_pair/run.sh ../p2p-pair-spandex /path/to/generate
 
 The optional Spandex directory contains `sccs/l2_spandex` and `memgen/l2_spandex` for the 512-set, four-way accelerator L2 with 128-bit lines and 64-bit words. The Stage 1 cache RTL archive provides this layout. Each simulator transcript records the two mode settings in its filename.
 
+## Checking a P2P launch in software
+
+A consumer sends one request to its producer and waits for data. If the producer listens on the other plane, it never sees that request. For example, with an LLC present, a producer in NONE listens on NoC6 while a consumer in RECALL sends on NoC4. Changing the consumer to NONE makes the link compatible. NONE and FULL also work together when the FULL endpoint has a private L2.
+
+**Linux.** Submit both endpoints in the same `esp_run` or `esp_run_parallel` call and use their canonical ESP device names. Before starting the first worker, libesp checks each enabled consumer's static sources and each selectable entry in its dynamic YX table against enabled peers in that launch. It checks each multicast connection individually. Independent pipelines can use different plane assignments. A mismatch terminates the call through libesp's usual fatal-error path and identifies the producer, consumer, effective modes and request planes.
+
+The dynamic table describes possible peers. The accelerator chooses the entry later. Limit the table to the peers it can select in this invocation. When several enabled invocations share a peer name, the check considers each a candidate. For a peer started in another call or process, the application coordinates the two configurations. A direct-ioctl orchestrator can query `ESP_IOC_P2P_MODE` on both device descriptors before starting either endpoint. It passes the requested mode, footprint and reuse factor for the upcoming invocation and reads back `effective`.
+
+Generate the board configuration with `make esp-config`, rebuild and install the matching `esp.ko`, and relink applications with the updated `libesp.a`. SoCGen records the LLC setting and private accelerator L2 locations used by the bitstream. The driver uses the same AUTO policy for the query and the eventual transfer. It leaves the application's descriptor intact. Two explicit NONE endpoints, or two endpoints each explicitly using LLC or RECALL, are compatible on every topology and need no query. When a query is necessary, an older driver reports an error before the launch.
+
+**Bare metal.** Before writing `CMD_MASK_START` to either endpoint, choose an explicit mode for each socket. With the LLC disabled every socket uses NONE. With the LLC enabled, a socket configured for FULL without a private L2 uses RECALL. Use the table above to check the resulting request plane for every producer/consumer pair, including every multicast consumer and every selectable dynamic peer. Two sockets programmed for FULL can therefore be incompatible when only one has a private L2. The bare-metal helpers `esp_p2p_init` and `esp_set_acc_yx_table` program peer addresses. The application owns this mode check.
+
+**Verification.** Run the host regression from the ESP root.
+
+```sh
+python3 soft/common/drivers/linux/libesp/tests/p2p_launch.py
+```
+
+The test drives both public launch functions with simulated device I/O and the driver's production mode-selection code. It checks 648 ordered combinations across LLC presence, per-endpoint L2 presence, explicit modes and AUTO thresholds. Thirteen additional cases cover dynamic selection, multicast, independent pipelines, cross-group launch, disabled peers, ordinary memory, old drivers and malformed configuration. Every rejected case requires zero device starts. Compatible cases check which descriptors reach the device and retain their requested mode. In a separate replay on the two generated RTL sockets, all eight compatible ordered pairs completed on MESI and on Spandex. The Linux module and library also cross-built for RISC-V and LEON3. The host regression and RTL simulation run separately. A Linux-on-board end-to-end launch remains pending.
+
 ## Memory and peer reads in one invocation
 
 The native socket regression also drives an ordinary read, selects a peer with the next descriptor's user field, clears that field immediately after grant, then issues another ordinary read. The scoreboard checks the data for all three transfers. This uses direct and scatter-gather addressing, including the real page-table fetch in the latter case. The cache-enabled cases use the production private L2 and LLC and a modeled peer. The FULL-without-L2 case exercises the fallback. Run `rtl/sockets/proxy/sim/run_dma_tb.sh` in the corresponding compiled workspace, adding `--coherent` for the MESI and Spandex fixtures.

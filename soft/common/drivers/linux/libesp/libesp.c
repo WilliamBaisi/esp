@@ -60,6 +60,15 @@ bool thread_is_p2p(esp_thread_info_t *thread)
     return ((thread->esp_desc)->p2p_store || (thread->esp_desc)->p2p_nsrcs);
 }
 
+/* The first enabled invocation determines the existing group scheduling policy. */
+static bool group_is_p2p(esp_thread_info_t *group, unsigned count)
+{
+    unsigned i;
+    for (i = 0; i < count; i++)
+        if (group[i].run) return thread_is_p2p(&group[i]);
+    return false;
+}
+
 unsigned DMA_WORD_PER_BEAT(unsigned _st) { return (sizeof(void *) / _st); }
 
 void *accelerator_thread(void *ptr)
@@ -190,7 +199,7 @@ void esp_run(esp_thread_info_t cfg[], unsigned nacc)
 {
     int i;
 
-    if (thread_is_p2p(&cfg[0])) {
+    if (group_is_p2p(cfg, nacc)) {
         esp_thread_info_t *cfg_ptrs[1];
         cfg_ptrs[0] = cfg;
 
@@ -210,6 +219,96 @@ void esp_run(esp_thread_info_t cfg[], unsigned nacc)
     }
 }
 
+struct p2p_endpoint {
+    esp_thread_info_t *info;
+    int mode; /* -1 until a peer needs this endpoint's effective mode */
+};
+
+static unsigned request_plane(unsigned mode)
+{
+    return mode == ACC_COH_LLC || mode == ACC_COH_RECALL ? 4 : 6;
+}
+
+static int endpoint_mode(struct p2p_endpoint *endpoint)
+{
+    const struct esp_access *access = endpoint->info->esp_desc;
+    struct esp_p2p_mode query = {
+        .requested = access->coherence,
+        .footprint = access->footprint,
+        .reuse_factor = access->reuse_factor,
+    };
+
+    if (endpoint->mode < 0) {
+        if (ioctl(endpoint->info->fd, ESP_IOC_P2P_MODE, &query) < 0)
+            die_errno("Cannot resolve native P2P mode for %s", endpoint->info->devname);
+        if (query.effective > ACC_COH_FULL)
+            die("Invalid effective P2P mode %u for %s", query.effective, endpoint->info->devname);
+        endpoint->mode = query.effective;
+    }
+    return endpoint->mode;
+}
+
+static void check_peer(struct p2p_endpoint *sink, const char *name,
+                       struct p2p_endpoint *endpoints, size_t count)
+{
+    static const char *const modes[] = {"NONE", "LLC", "RECALL", "FULL"};
+    size_t i;
+
+    if (!name[0] || !memchr(name, '\0', ESP_DEVNAME_LEN))
+        die("Invalid P2P peer name on %s", sink->info->devname);
+    if (!strcmp(sink->info->devname, name)) return;
+
+    for (i = 0; i < count; i++) {
+        struct p2p_endpoint *source = &endpoints[i];
+        unsigned src, dst;
+        if (strcmp(source->info->devname, name)) continue;
+
+        src = source->info->esp_desc->coherence;
+        dst = sink->info->esp_desc->coherence;
+        /* These choices agree on any topology, including systems without an LLC. */
+        if ((src == ACC_COH_NONE && dst == ACC_COH_NONE) ||
+            (request_plane(src) == 4 && request_plane(dst) == 4)) continue;
+
+        src = endpoint_mode(source);
+        dst = endpoint_mode(sink);
+        if (request_plane(src) != request_plane(dst))
+            die("Incompatible native P2P link %s -> %s: %s listens on NoC%u, "
+                "%s requests on NoC%u",
+                name, sink->info->devname, modes[src], request_plane(src), modes[dst],
+                request_plane(dst));
+    }
+}
+
+static void check_p2p_links(esp_thread_info_t *cfg[], unsigned nthreads, unsigned *nacc,
+                            size_t count)
+{
+    struct p2p_endpoint *endpoints = calloc(count, sizeof(*endpoints));
+    unsigned i, j;
+    size_t k = 0;
+    if (!endpoints) die_errno("Cannot allocate P2P endpoint list");
+
+    for (i = 0; i < nthreads; i++) {
+        for (j = 0; j < nacc[i]; j++) {
+            if (!cfg[i][j].run) continue;
+            endpoints[k].info = &cfg[i][j];
+            endpoints[k].mode = -1;
+            k++;
+        }
+    }
+
+    for (k = 0; k < count; k++) {
+        const struct esp_access *access = endpoints[k].info->esp_desc;
+        if (access->p2p_nsrcs > ARRAY_SIZE(access->p2p_srcs) ||
+            access->ndev_yx_table > ARRAY_SIZE(access->acc_yx_table))
+            die("Invalid P2P peer count on %s", endpoints[k].info->devname);
+        for (j = 0; j < access->p2p_nsrcs; j++)
+            check_peer(&endpoints[k], access->p2p_srcs[j], endpoints, count);
+        for (j = 0; j < access->ndev_yx_table; j++)
+            check_peer(&endpoints[k], access->acc_yx_table[j], endpoints, count);
+    }
+    free(endpoints);
+}
+
 void esp_run_parallel(esp_thread_info_t *cfg[], unsigned nthreads, unsigned *nacc)
 {
     int i, j;
@@ -217,6 +316,8 @@ void esp_run_parallel(esp_thread_info_t *cfg[], unsigned nthreads, unsigned *nac
     struct timespec th_end;
     pthread_t *thread = malloc(nthreads * sizeof(pthread_t));
     int rc            = 0;
+    size_t active = 0;
+    bool named_peers = false;
     esp_config(cfg, nthreads, nacc);
     for (i = 0; i < nthreads; i++) {
         unsigned len = nacc[i];
@@ -224,6 +325,10 @@ void esp_run_parallel(esp_thread_info_t *cfg[], unsigned nthreads, unsigned *nac
             esp_thread_info_t *info = cfg[i] + j;
             const char *prefix      = "/dev/";
             char path[70];
+
+            if (!info->run) continue;
+            active++;
+            if (info->esp_desc->p2p_nsrcs || info->esp_desc->ndev_yx_table) named_peers = true;
 
             if (strlen(info->devname) > 64) {
                 contig_handle_t *handle = lookup_handle(info->hw_buf, NULL);
@@ -243,6 +348,8 @@ void esp_run_parallel(esp_thread_info_t *cfg[], unsigned nthreads, unsigned *nac
         }
     }
 
+    if (named_peers) check_p2p_links(cfg, nthreads, nacc, active);
+
     gettime(&th_start);
     for (i = 0; i < nthreads; i++) {
         struct thread_args *args = malloc(sizeof(struct thread_args));
@@ -250,7 +357,7 @@ void esp_run_parallel(esp_thread_info_t *cfg[], unsigned nthreads, unsigned *nac
         args->info = cfg[i];
         args->nacc = nacc[i];
 
-        if (thread_is_p2p(cfg[i])) {
+        if (group_is_p2p(cfg[i], nacc[i])) {
             if (nthreads == 1) accelerator_thread_p2p((void *)args);
             else
                 rc = pthread_create(&thread[i], NULL, accelerator_thread_p2p, (void *)args);

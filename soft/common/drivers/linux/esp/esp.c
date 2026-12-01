@@ -30,6 +30,7 @@
 #include <asm/uaccess.h>
 
 #include <esp.h>
+#include "coherence.h"
 
 #define PFX             "esp: "
 #define ESP_MAX_DEVICES 64
@@ -145,7 +146,6 @@ void esp_status_init(void)
 
 static void esp_runtime_config(struct esp_device *esp)
 {
-    unsigned int footprint, footprint_llc_threshold;
     // Update number of active accelerators
     esp_status.active_acc_cnt += 1;
 
@@ -157,37 +157,9 @@ static void esp_runtime_config(struct esp_device *esp)
     }
 
     if (esp->coherence == ACC_COH_AUTO) {
-
-        // Evaluate footprint
-        if (esp->alloc_policy == CONTIG_ALLOC_PREFERRED ||
-            esp->alloc_policy == CONTIG_ALLOC_LEAST_LOADED) {
-
-            footprint = esp_status.active_footprint_split[esp->ddr_node] + esp->footprint;
-            footprint_llc_threshold = cache_llc_bank_size;
-        }
-        else { // CONTIG_ALLOC_BALANCED
-
-            footprint = esp_status.active_footprint + esp->footprint;
-            ;
-            footprint_llc_threshold = cache_llc_size;
-        }
-
-        // Cache coherence choice
-        if (esp->footprint < cache_l2_size) {
-            if (esp->reuse_factor > 1) {
-                esp->coherence = ACC_COH_FULL;
-                esp_status.active_acc_cnt_full++;
-            }
-            else {
-                esp->coherence = ACC_COH_RECALL;
-            }
-        }
-        else if (esp->footprint < cache_llc_bank_size) {
-            esp->coherence = ACC_COH_RECALL;
-        }
-        else {
-            esp->coherence = ACC_COH_NONE;
-        }
+        esp->coherence = esp_select_coherence(esp->coherence, esp->footprint, esp->reuse_factor,
+                                              cache_l2_size, cache_llc_bank_size);
+        if (esp->coherence == ACC_COH_FULL) esp_status.active_acc_cnt_full++;
     }
 
     // Update footprint
@@ -317,12 +289,13 @@ static long esp_set_src(struct esp_device *esp, char *src_name, int src_index, i
     struct list_head *ele;
     struct esp_device *dev;
 
+    if (strnlen(src_name, ESP_DEVNAME_LEN) == ESP_DEVNAME_LEN) return false;
     dev_dbg(esp->pdev, "searching P2P source %s\n", src_name);
     spin_lock(&esp_devices_lock);
     list_for_each(ele, &esp_devices)
     {
         dev = list_entry(ele, struct esp_device, list);
-        if (!strncmp(src_name, dev->dev->kobj.name, strlen(dev->dev->kobj.name))) {
+        if (!strcmp(src_name, dev->dev->kobj.name)) {
             unsigned y = esp_get_y(dev);
             unsigned x = esp_get_x(dev);
             if (is_yx) {
@@ -516,11 +489,28 @@ out:
     return rc;
 }
 
+static long esp_p2p_mode_ioctl(struct esp_device *esp, void __user *argp)
+{
+    struct esp_p2p_mode query;
+    unsigned int yx;
+
+    if (esp->third_party) return -EOPNOTSUPP;
+    if (copy_from_user(&query, argp, sizeof(query))) return -EFAULT;
+    if (query.requested > ACC_COH_AUTO) return -EINVAL;
+
+    /* The low YX bits are the read-only coordinates of this socket. */
+    yx = ioread32be(esp->iomem + YX_REG);
+    if (!esp_get_p2p_mode(&query, yx, cache_l2_size, cache_llc_bank_size)) return -ENODEV;
+    if (copy_to_user(argp, &query, sizeof(query))) return -EFAULT;
+    return 0;
+}
+
 static long esp_do_ioctl(struct file *file, unsigned int cm, void __user *arg)
 {
     struct esp_device *esp = file->private_data;
 
     switch (cm) {
+        case ESP_IOC_P2P_MODE: return esp_p2p_mode_ioctl(esp, arg);
         case ESP_IOC_RUN: return esp_run_ioctl(esp);
         case ESP_IOC_FLUSH: return esp_flush_ioctl(esp, arg);
         default:
