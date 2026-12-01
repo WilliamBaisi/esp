@@ -195,7 +195,7 @@ Native accelerator XML enables this producer by default. Use `independent_p2p_wr
 
 The local tag family `native-dma/p2p-<stage>` pairs each of nine historical designs with its producer fix. The sibling kit `esp-native-dma-checkpoints/p2p` contains the exact parents, sources, generated inputs, build instructions and raw Questa/Vivado reports. Its progress trace delays a single consumer by 128 cycles while the Stage 2b socket with split issue, two read slots and two write slots reads eight uncached beats. Enabling the producer changes the read grant from cycle 141 to cycle 1, read completion from 160 to 20, and completion of both transfers from 160 to 141. These measurements cover one directed 64-bit workload.
 
-The four producer coherence modes were tested with a protocol-driven peer. A separate Stage 2b probe exposes an existing issue in the fully coherent receiving socket with a private L2. An accelerator-issued P2P read asserts the cache write command for both direct and scatter/gather addressing. This affects end-to-end transfers using that receiver and requires a separate consumer-side change.
+The four producer coherence modes were tested with a protocol-driven peer. At the Stage 2b producer checkpoint a fully coherent receiving socket issued a private-cache write command for a P2P read. The receiver fix selects the NoC queues through the final accepted peer beat. Two generated sockets exercise the physical plane assignments with both cache protocols. A separate socket regression alternates ordinary and peer reads within one invocation under direct and scatter-gather addressing. [Receiver checkpoint and test instructions](p2p_pair/README.md)
 
 ## Recoverable implementations and comparison protocol
 
