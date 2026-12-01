@@ -188,6 +188,7 @@ end;
   signal dma_snd_wrreq_int    : std_ulogic;
   signal dma_snd_data_in_int  : dma_noc_flit_type;
   signal dma_snd_full_int     : std_ulogic;
+  signal dma_use_l2           : std_ulogic;
   signal dma_rcv_ready        : std_ulogic;
   signal dma_rcv_data         : dma_noc_flit_type;
   signal dma_rcv_valid        : std_ulogic;
@@ -418,6 +419,7 @@ begin
       llc_coherent_dma_snd_wrreq    => coherent_dma_snd_wrreq,
       llc_coherent_dma_snd_data_in  => coherent_dma_snd_data_in,
       llc_coherent_dma_snd_full     => coherent_dma_snd_full,
+      coherent_dma_selected         => dma_use_l2,
       coherent_dma_read             => dma_read,
       coherent_dma_write            => dma_write,
       coherent_dma_length           => dma_length,
@@ -444,22 +446,13 @@ begin
   dma_snd_data_in      <= dma_snd_data_in_int;
 
   -- From Noc or l2 wrapper to DMA
-  coherence_model_select: process (bank, dma_rcv_data, dma_rcv_valid, dma_snd_ready,
+  coherence_model_select: process (dma_use_l2, dma_rcv_data, dma_rcv_valid, dma_snd_ready,
                                    dma_rcv_data_out, dma_rcv_empty, dma_snd_full,
                                    dma_rcv_rdreq_int, dma_snd_wrreq_int) is
-    variable coherence, coherence_tmp : integer range 0 to ACC_COH_FULL;
-  begin  -- process coherence_model_select
-    coherence_tmp := conv_integer(bank(COHERENCE_REG)(COH_T_LOG2 - 1 downto 0));
-
-    if CFG_LLC_ENABLE = 0 then
-      coherence := ACC_COH_NONE;
-    elsif has_l2 = 0 and coherence_tmp = ACC_COH_FULL then
-      coherence := ACC_COH_RECALL;
-    else
-      coherence := coherence_tmp;
-    end if;
-
-    if coherence = ACC_COH_FULL then
+  begin
+    if dma_use_l2 = '1' then
+      dma_rcv_rdreq        <= '0';
+      dma_snd_wrreq        <= '0';
       dma_rcv_data_out_int <= dma_rcv_data;
       dma_rcv_empty_int    <= not dma_rcv_valid;
       dma_snd_full_int     <= not dma_snd_ready;
@@ -473,14 +466,8 @@ begin
 
       dma_rcv_ready        <= '0';
       dma_snd_valid        <= '0';
-    end if;
-
-    if coherence /= ACC_COH_FULL then
       dma_rcv_rdreq        <= dma_rcv_rdreq_int;
       dma_snd_wrreq        <= dma_snd_wrreq_int;
-    else
-      dma_rcv_rdreq        <= '0';
-      dma_snd_wrreq        <= '0';
     end if;
 
   end process coherence_model_select;

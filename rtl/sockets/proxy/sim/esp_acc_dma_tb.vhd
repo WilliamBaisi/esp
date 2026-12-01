@@ -248,7 +248,8 @@ architecture tb of esp_acc_dma_tb is
       flush : in std_ulogic; flushed, write_tail_consumed : out std_ulogic);
   end component;
   constant VIA_L2 : boolean := COH_MODE = ACC_COH_FULL and PRIVATE_L2;
-  signal use_l2 : boolean;
+  signal dma_use_l2 : std_ulogic;
+  signal test_peer_read : boolean := false;
   signal l2_full, l2_empty, coherent_empty, coherent_full : std_ulogic;
   signal l2_rx : dma_noc_flit_type;
   signal cache_read, cache_write, cache_ready, cache_flush, flushed : std_ulogic;
@@ -343,6 +344,7 @@ begin
       acc_flush_done               => flushed,
       mon_dvfs                     => open,
       acc_activity                 => open,
+      coherent_dma_selected        => dma_use_l2,
       coherent_dma_read            => cache_read,
       coherent_dma_write           => cache_write,
       coherent_dma_length          => cache_length,
@@ -369,22 +371,24 @@ begin
   -- plane and answers reads (page table, memory, P2P source) on the receive
   -- queue. Write bursts are checked against the address-derived pattern.
   -----------------------------------------------------------------------------
-  use_l2 <= COH_MODE /= ACC_COH_NONE and PRIVATE_L2 and
-            unsigned(bank(COHERENCE_REG)(1 downto 0)) = ACC_COH_FULL;
-  socket_rx <= peer_input when PEER_ON_PLAIN else l2_rx when use_l2 else dma_rcv_data_out;
-  socket_empty <= peer_empty when PEER_ON_PLAIN else l2_empty when use_l2 else dma_rcv_empty;
-  socket_full <= peer_full when PEER_ON_PLAIN else l2_full when use_l2 else dma_snd_full;
-  llc_empty <= peer_empty when PEER_ON_LLC else coherent_empty when COH_MODE /= ACC_COH_NONE else '1';
-  llc_full <= peer_full when PEER_ON_LLC else coherent_full when COH_MODE /= ACC_COH_NONE else '0';
-  dma_rcv_rdreq <= llc_pop when PACKET_LLC else plain_pop;
-  dma_snd_wrreq <= llc_send when PACKET_LLC else plain_send;
-  dma_snd_data_in <= llc_tx when PACKET_LLC else plain_tx;
+  socket_rx <= peer_input when PEER_ON_PLAIN else l2_rx when dma_use_l2 = '1' else dma_rcv_data_out;
+  socket_empty <= peer_empty when PEER_ON_PLAIN else l2_empty when dma_use_l2 = '1' else dma_rcv_empty;
+  socket_full <= peer_full when PEER_ON_PLAIN else l2_full when dma_use_l2 = '1' else dma_snd_full;
+  llc_empty <= peer_empty when PEER_ON_LLC else dma_rcv_empty when test_peer_read else coherent_empty when COH_MODE /= ACC_COH_NONE else '1';
+  llc_full <= peer_full when PEER_ON_LLC else model_full when test_peer_read else coherent_full when COH_MODE /= ACC_COH_NONE else '0';
+  -- Route the directed peer to the receiver's physical plane. Outside the
+  -- peer exchange, coherent memory traffic goes to the production caches.
+  dma_rcv_rdreq <= llc_pop when PACKET_LLC or (test_peer_read and PEER_ON_PLAIN) else
+                   plain_pop when COH_MODE = ACC_COH_NONE or test_peer_read else '0';
+  dma_snd_wrreq <= llc_send when PACKET_LLC or (test_peer_read and PEER_ON_PLAIN) else
+                   plain_send when COH_MODE = ACC_COH_NONE or test_peer_read else '0';
+  dma_snd_data_in <= llc_tx when PACKET_LLC or (test_peer_read and PEER_ON_PLAIN) else plain_tx;
 
-  cache_rx <= peer_input when PEER_ON_LLC else cache_reply;
-  memory_plain_send <= '0' when PEER_ON_PLAIN else plain_send;
-  memory_plain_pop <= '0' when PEER_ON_PLAIN else plain_pop;
-  memory_llc_send <= '0' when PEER_ON_LLC else llc_send;
-  memory_llc_pop <= '0' when PEER_ON_LLC else llc_pop;
+  cache_rx <= peer_input when PEER_ON_LLC else dma_rcv_data_out when test_peer_read else cache_reply;
+  memory_plain_send <= '0' when PEER_ON_PLAIN or test_peer_read else plain_send;
+  memory_plain_pop <= '0' when PEER_ON_PLAIN or test_peer_read else plain_pop;
+  memory_llc_send <= '0' when PEER_ON_LLC or test_peer_read else llc_send;
+  memory_llc_pop <= '0' when PEER_ON_LLC or test_peer_read else llc_pop;
   peer_pop <= plain_pop when PEER_ON_PLAIN else llc_pop;
   peer_push <= plain_send when PEER_ON_PLAIN else llc_send;
   peer_output <= plain_tx when PEER_ON_PLAIN else llc_tx;
@@ -439,7 +443,7 @@ begin
         if bufdout_valid = '1' and bufdout_ready = '1' then
           w_flits_rx := w_flits_rx + 1;
         end if;
-        if not use_l2 then
+        if dma_use_l2 = '0' then
           assert (plain_send or plain_pop or cache_read or cache_write) = '0'
             report "coherent DMA used the wrong port" severity failure;
         else
@@ -470,7 +474,7 @@ begin
     end process;
   end generate;
 
-  directed_memory: if AXI_OT < 0 and (COH_MODE = ACC_COH_NONE or PACKET_LLC) generate
+  directed_memory: if AXI_OT < 0 and (COH_MODE = ACC_COH_NONE or PACKET_LLC or PEER_TEST) generate
   mem_model : process (clk)
     constant PMAX : integer := 256;
     type pk_t is (k_read, k_pt, k_p2p);
@@ -539,6 +543,10 @@ begin
               target_x := get_destination_x(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & fl);
               target_y := get_destination_y(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & fl);
               cur_addr := (others => '0');
+              if test_peer_read then
+                assert cur_msg = REQ_P2P and target_x = TB_MEM_INFO(1).x
+                  report "expected a request to the selected peer" severity failure;
+              end if;
               if cur_msg = REQ_P2P then
                 rx := rx_len;
               else
@@ -653,7 +661,10 @@ begin
             pq(i).served := true;
             fl := (others => '0');
             fl(DMA_NOC_FLIT_SIZE - 1 downto DMA_NOC_FLIT_SIZE - PREAMBLE_WIDTH) := PREAMBLE_HEADER;
-            if PACKET_LLC then
+            if pq(i).kind = k_p2p then
+              fl := create_header(DMA_NOC_FLIT_SIZE, pq(i).y, pq(i).x,
+                                  TB_MEM_INFO(0).y, TB_MEM_INFO(1).x, RSP_P2P, x"00");
+            elsif PACKET_LLC then
               fl := create_header(DMA_NOC_FLIT_SIZE, pq(i).y, pq(i).x,
                                   TB_MEM_INFO(0).y, TB_MEM_INFO(1).x, RSP_DATA_DMA, x"00");
             else
@@ -1382,6 +1393,22 @@ begin
         for j in 1 to 2000 loop tick(1); exit when exp_rd = exp_wr; assert j < 2000 severity failure; end loop;
       end loop;
       assert errors = 0 severity failure;
+      -- The preceding readbacks used ordinary memory. Change only the read
+      -- descriptor's user field, then access ordinary memory again.
+      apb_write(YX_REG, std_logic_vector(shift_left(to_unsigned(1, 32), 2 * YX_WIDTH)));
+      test_peer_read <= true;
+      rd_req("per-descriptor peer", 0, 8, 0, 1);
+      rd_length <= (others => '0'); rd_source <= (others => '0');
+      for i in 1 to 2000 loop
+        tick(1);
+        assert (cache_read or cache_write) = '0' report "peer read reached L2" severity failure;
+        exit when exp_rd = exp_wr;
+        assert i < 2000 report "peer reply did not drain" severity failure;
+      end loop;
+      test_peer_read <= false;
+      memory_read(224);
+      assert errors = 0 severity failure;
+      report "P2P RECEIVER TB PASSED";
       report "P2P PRODUCER TB PASSED";
       done <= true;
       wait;

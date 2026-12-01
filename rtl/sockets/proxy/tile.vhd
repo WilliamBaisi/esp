@@ -904,7 +904,9 @@ package tile is
       interrupt_wrreq               : out std_ulogic;
       interrupt_data_in             : out misc_noc_flit_type;
       acc_activity                  : out std_ulogic;
-      interrupt_full                : in  std_ulogic);
+      interrupt_full                : in  std_ulogic;
+      -- Select the private L2 stream in the generated socket wrapper.
+      coherent_dma_selected         : out std_ulogic);
   end component;
 
   component fixen_64to32 is

@@ -2,8 +2,8 @@
 # Copyright (c) 2011-2026 Columbia University, System Level Design Group
 # SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
-if [[ $# -lt 1 || $# -gt 2 || (${2:-} != "" && ${2:-} != --reproduce) ]]; then
-    echo "Usage: $0 <new simulation directory> [--reproduce]" >&2
+if [[ $# -lt 1 || $# -gt 2 ]]; then
+    echo "Usage: $0 <new simulation directory> [generated Spandex RTL directory]" >&2
     exit 2
 fi
 : "${XILINX_VIVADO:?Set XILINX_VIVADO to your Vivado installation}"
@@ -12,6 +12,13 @@ repo=$(cd -- "$testdir/../../../../.." && pwd)
 rtl=$repo/rtl
 cache=$rtl/caches/esp-caches
 [[ -d "$cache/l2/rtl" ]] || { echo 'Initialize rtl/caches/esp-caches for the MESI L2.' >&2; exit 2; }
+spandex=
+if [[ $# == 2 ]]; then
+    spandex=$(cd -- "$2" && pwd)
+    [[ -d "$spandex/sccs/l2_spandex" && -d "$spandex/memgen/l2_spandex" ]] || {
+        echo "Expected generated sccs/l2_spandex and memgen/l2_spandex under $spandex" >&2; exit 2;
+    }
+fi
 board=xilinx-vc707-xc7vx485t
 mkdir -- "$1"
 cd -- "$1"
@@ -23,6 +30,11 @@ cp "$testdir/endpoint.xml" "$acc/p2pprobe_rtl.xml"
 cp "$repo/socs/$board/"{Makefile,top.vhd} board/
 sed 's/^#CONFIG_CACHE_EN is not set$/CONFIG_CACHE_EN = y/' \
     "$repo/socs/defconfig/esp_${board}_defconfig" > "$socgen/.esp_config"
+if [[ -n $spandex ]]; then
+    ln -s "$spandex/sccs/l2_spandex" tech/sccs/l2_spandex
+    sed -i 's/^CONFIG_CACHE_RTL = y$/#CONFIG_CACHE_RTL is not set/;
+            s/^#CONFIG_CACHE_SPANDEX is not set$/CONFIG_CACHE_SPANDEX = y/' "$socgen/.esp_config"
+fi
 echo 'CONFIG_DMA_MAX_READS = 2' >> "$socgen/.esp_config"
 (cd board && make ESP_ROOT="$repo" SCCS= esp-config)
 python3 "$repo/tools/socketgen/socketgen.py" 64 ariane 128 64 tech axi \
@@ -46,36 +58,26 @@ vcom -quiet -93 "$rtl/techmap/maps/allmem.vhd" "$rtl/techmap/inferred/memory_inf
 vlog -quiet -sv +define+FPGA_CACHE_MEM+STATS_ENABLE +incdir+"$socgen" \
     +incdir+"$cache/common/defs" +incdir+"$cache/l2/rtl" \
     "$cache"/common/rtl/*.sv "$cache"/l2/rtl/*.sv
+if [[ -n $spandex ]]; then
+    vlog -quiet "$spandex"/memgen/l2_spandex/*.v "$spandex"/sccs/l2_spandex/*/*.v
+fi
 v=$XILINX_VIVADO/data/verilog/src
 vlog -quiet "$rtl"/techmap/virtex7/mem/BRAM*.v \
     "$v"/retarget/RAMB16_S{1_S1,2_S2,4_S4,9_S9,18_S18,36_S36}.v \
     "$v"/unisims/RAMB{18,36}E1.v "$v/glbl.v"
 vcom -quiet -93 "$testdir/endpoint.vhd" "$socketgen/noc_p2pprobe_rtl.vhd"
 vcom -quiet -2008 "$testdir/tb.vhd"
-run_pair() {
-    local mode=$1 diagnostic=$2 log=$3
-    vsim -c -quiet -t 1ps -voptargs=+acc -gRX_MODE="$mode" -gEXPECT_MISROUTE="$diagnostic" \
-        work.dma_p2p_pair_tb work.glbl -do 'onbreak {quit -code 1}; run -all; quit -f' > "$log" || return 1
-    grep -q 'PAIR TEST PASSED' "$log" && grep -q 'Errors: 0,' "$log"
-}
-
-run_pair 0 false rx-uncached.log
-grep 'PAIR cycle' rx-uncached.log
-if [[ ${2:-} == --reproduce ]]; then
-    # Require the delivery test to fail specifically on the misrouted handshake,
-    # then rerun the same stimulus through the diagnostic observation window.
-    if run_pair 3 false rx-full-delivery.log; then
-        echo "Full-coherence delivery passed; the original fault was not reproduced." >&2
-        exit 1
-    fi
-    grep -F '** Failure: P2P receiver issued a private L2 write command' rx-full-delivery.log
-    run_pair 3 true rx-full-observation.log
-    grep 'PAIR cycle' rx-full-observation.log
-else
-    if ! run_pair 3 false rx-full-delivery.log; then
-        grep -E 'PAIR cycle|\*\* (Fatal|Error|Failure):' rx-full-delivery.log >&2 || true
-        echo "Full-coherence delivery failed. See $PWD/rx-full-delivery.log" >&2
-        exit 1
-    fi
-    grep 'PAIR cycle' rx-full-delivery.log
-fi
+# The original Step 1 reproducer remains at native-dma/p2p-receiver-step1.
+# Exercise the two established ESP plane assignments with real sockets.
+opts=(-voptargs=+acc)
+if [[ -n $spandex ]]; then opts=(-voptargs="-O0 +acc"); fi
+for pair in "0 0" "0 3" "3 0" "3 3" "1 1" "1 2" "2 1" "2 2"; do
+    read -r tx rx <<< "$pair"
+    log="tx-$tx-rx-$rx.log"
+    vsim -c -quiet -t 1ps "${opts[@]}" -gTX_MODE="$tx" -gRX_MODE="$rx" \
+        work.dma_p2p_pair_tb work.glbl -do 'onbreak {quit -code 1}; run -all; quit -f' > "$log"
+    grep -q 'PAIR TEST PASSED' "$log" && grep -q 'Errors: 0,' "$log" || {
+        tail -15 "$log" >&2; exit 1;
+    }
+    echo "PASS producer mode $tx, receiver mode $rx"
+done

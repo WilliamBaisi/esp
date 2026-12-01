@@ -136,7 +136,9 @@ entity esp_acc_dma is
     -- tile->NoC5
     interrupt_wrreq                     : out std_ulogic;
     interrupt_data_in                   : out misc_noc_flit_type;
-    interrupt_full                      : in  std_ulogic);
+    interrupt_full                      : in  std_ulogic;
+    -- Select the private L2 stream in the generated socket wrapper.
+    coherent_dma_selected         : out std_ulogic);
 
 end esp_acc_dma;
 
@@ -199,7 +201,7 @@ architecture rtl of esp_acc_dma is
     return std_logic_vector(remaining);
   end function;
 
-  signal read_length : std_logic_vector(31 downto 0);
+  signal use_private_l2 : std_ulogic;
 
   -- plug & play info
   signal pconfig : apb_config_type;
@@ -673,7 +675,10 @@ begin  -- rtl
     producer_push <= '0'; producer_pop <= '0'; producer_flit <= (others => '0');
   end generate;
 
-  read_length <= rd_length;
+  -- The ordered receiver owns the physical peer queues through its final
+  -- accepted beat. Ordinary FULL-mode transfers use the private cache.
+  use_private_l2 <= '1' when coherence = ACC_COH_FULL and p2p_load = '0' else '0';
+  coherent_dma_selected <= use_private_l2;
 
   -- Consumer-side P2P reads use ordered service. An independent producer
   -- may occupy the write data port while ordinary reads are admitted.
@@ -1181,7 +1186,7 @@ begin  -- rtl
 
   make_packet: process (bankreg, pending_dma_write, tlb_empty, dma_address, dma_length,
                         p2p_src_index_r, p2p_dst_arr_y, p2p_dst_arr_x, p2p_dst_y, p2p_dst_x,
-                        coherence, local_y, local_x, dma_tran_done, source_r, dma_tran_id)
+                        coherence, local_y, local_x, p2p_load, p2p_store, p2p_mcast_ndests, source_r, dma_tran_id)
     variable msg_type : noc_msg_type;
     variable header_v : dma_noc_flit_type;
     variable tmp : std_logic_vector(63 downto 0);
@@ -1446,7 +1451,7 @@ begin  -- rtl
                           dma_rcv_data_out_int, header_r, payload_address_r, payload_length_r,
                           dma_tran_start, tlb_empty, pending_dma_write, pending_dma_read,
                           coherent_dma_ready, size_r, coherence, p2p_req_rcv_empty, p2p_req_rcv_data_out,
-                          p2p_rsp_snd_full, acc_flush_done, read_length, rcv_p2p_length,
+                          p2p_rsp_snd_full, acc_flush_done, use_private_l2, rcv_p2p_length,
                           skip_wait_p2p_req, p2p_header_r,
                           rsp_state, ot_read_count, read_id_fifo, read_id_fifo_rd,
                           rob_data, rob_wr_ptr, rob_rd_ptr, rob_complete, rob_tran_id,
@@ -1601,7 +1606,7 @@ begin  -- rtl
           if DMA_NOC_WIDTH > ARCH_BITS and (coherence = ACC_COH_LLC or coherence = ACC_COH_RECALL) then
             set_word_count <= '1';
           end if;
-          if coherence /= ACC_COH_FULL then
+          if use_private_l2 = '0' then
             dma_next <= send_header;
           else
             dma_next <= fully_coherent_request;
@@ -1775,7 +1780,7 @@ begin  -- rtl
             null;  -- stall: wait for a read completion
           else
             sample_flits <= '1';
-            if coherence /= ACC_COH_FULL then
+            if use_private_l2 = '0' then
               dma_next <= send_header;
             else
               dma_next <= fully_coherent_request;
@@ -1878,7 +1883,7 @@ begin  -- rtl
               else
                 sample_flits <= '1';
                 rd_handshaken_n <= '0';
-                if coherence /= ACC_COH_FULL then
+                if use_private_l2 = '0' then
                   dma_next <= send_header;
                 else
                   dma_next <= fully_coherent_request;
@@ -1896,7 +1901,7 @@ begin  -- rtl
               else
                 sample_flits <= '1';
                 rd_handshaken_n <= '0';
-                if coherence /= ACC_COH_FULL then
+                if use_private_l2 = '0' then
                   dma_next <= send_header;
                 else
                   dma_next <= fully_coherent_request;
@@ -1919,7 +1924,7 @@ begin  -- rtl
             if dma_tran_start = '1' and scatter_gather /= 0 then
               sample_flits <= '1';
               wr_handshaken_n <= '0';
-              if coherence /= ACC_COH_FULL then
+              if use_private_l2 = '0' then
                 if p2p_store = '1' then
                   dma_next <= wait_req_p2p;
                 else
@@ -1931,7 +1936,7 @@ begin  -- rtl
             elsif scatter_gather = 0 then
               sample_flits <= '1';
               wr_handshaken_n <= '0';
-              if coherence /= ACC_COH_FULL then
+              if use_private_l2 = '0' then
                 if p2p_store = '1' then
                   dma_next <= wait_req_p2p;
                 else
@@ -2154,7 +2159,7 @@ begin  -- rtl
           -- are not the end of the transaction.
           bufdin_tag <= acc_tag_from_tlb;
           if preamble = PREAMBLE_TAIL and
-             not (msg = REQ_P2P and burst_count < read_length) then
+             not (msg = REQ_P2P and burst_count < len) then
             bufdin_last <= acc_req_last_from_tlb;
           end if;
           if bufdin_ready = '1' then
@@ -2162,7 +2167,7 @@ begin  -- rtl
             increment_burst_count <= '1';
             if preamble = PREAMBLE_TAIL then
               --if producer sends less data than requested, then wait for another header
-              if msg = REQ_P2P and (burst_count < read_length) then
+              if msg = REQ_P2P and (burst_count < len) then
                   dma_next <= reply_header;
               else
                 dma_tran_done <= '1';
