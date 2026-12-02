@@ -61,6 +61,7 @@ entity esp_acc_dma_tb is
     DISJOINT : boolean := false;
     SPLIT_ISSUE : boolean := false;
     RANGED, ORDERED, ORDER_TEST, PERF_ONLY, CREDIT_TEST : boolean := false;
+    OVERLAP_PERF : boolean := false;
     PEER_TEST : boolean := false;
     INDEPENDENT_PRODUCER : boolean := true;
     WRITE_DEPTH : integer range 1 to 2 := 1;
@@ -1090,7 +1091,7 @@ begin
     procedure present_read (idx, len, tag : natural; src : natural := 0; readback : boolean := false) is
       variable t : tag_t;
     begin
-      if SG = 1 or DISJOINT or ORDERED then
+      if SG = 1 or DISJOINT or ORDERED or RANGED then
         t := std_logic_vector(to_unsigned(tag mod 2**DMA_ACC_TAG_WIDTH, DMA_ACC_TAG_WIDTH));
       else
         t := (others => '0');
@@ -1343,6 +1344,25 @@ begin
     if ORDER_TEST then
       n := 512;
       if SG = 0 then n := n + to_integer(NOSG_DST_OFFSET - NOSG_SRC_OFFSET) / FLIT_BYTES; end if;
+      if OVERLAP_PERF then
+        assert ORDERED or RANGED report "overlap timing requires ordered descriptors" severity failure;
+        for offset in 0 to 1 loop
+          boot("D1 overlap comparison");
+          m_latency <= 24;
+          tick(1);
+          started := now;
+          -- At offset zero all 64 beats overlap. Shifting by 32 leaves half shared.
+          issue_pair(n + offset * 32, 64, 512, 64);
+          wait_all("overlap D1", 10000, 0);
+          report "D1 shared beats = " & integer'image(64 - offset * 32) &
+                 ", cycles = " & integer'image((now-started)/(10 ns));
+          rd_req("overlap D1 readback", n, 64, 7);
+          wait_all("overlap D1 readback", 10000);
+        end loop;
+        assert errors = 0 report "overlap timing data mismatch" severity failure;
+        report "OVERLAP COMPARISON PASSED";
+        done <= true; wait;
+      end if;
       boot("H0 disjoint D1 comparison");
       m_latency <= 24;
       tick(1);

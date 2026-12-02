@@ -31,6 +31,28 @@ if [[ ${2:-} == --coherent ]]; then
     vcom -quiet -93 "$tests/dma_cache_test_memory.vhd"
     paths=("1 -1 true" "2 -1 true" "3 -1 true" "3 -1 false")
 fi
+# Time 32- and 64-beat overlap at the same 2x2 split-issue configuration as D1.
+if [[ ${DMA_OVERLAP_PERF:-false} == true ]]; then
+    for path in "${paths[@]}"; do
+        read -r mode axi l2 <<< "$path"
+        for sg in 0 1; do
+            for ranged in false true; do
+                ordered=true
+                if [[ $ranged == true ]]; then ordered=false; fi
+                log="overlap-${fixture}sg${sg}-coh${mode}-axi${axi}-l2${l2}-range${ranged}.log"
+                vsim -c -quiet -t 1ps "${opts[@]}" -gORDER_TEST=true -gOVERLAP_PERF=true \
+                    -gORDERED="$ordered" -gRANGED="$ranged" -gSPLIT_ISSUE=true -gREAD_DEPTH=2 -gWRITE_DEPTH=2 \
+                    -gSG="$sg" -gCOH_MODE="$mode" -gAXI_OT="$axi" -gPRIVATE_L2="$l2" "${tops[@]}" \
+                    -do 'onbreak {quit -code 1}; run -all; quit -f' > "$log"
+                grep -q 'OVERLAP COMPARISON PASSED' "$log" && grep -q 'Errors: 0,' "$log" || {
+                    tail -18 "$log"; exit 1;
+                }
+                echo "PASS $log"
+            done
+        done
+    done
+    exit 0
+fi
 run_case() {
     local test=$1 ordered=$2 split=$3 reads=$4 writes=$5 sg=$6 mode=$7 axi=$8 l2=$9
     local extra=() marker="ORDERED DMA TB PASSED"
