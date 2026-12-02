@@ -199,6 +199,51 @@ The four producer coherence modes were tested with a protocol-driven peer. At th
 
 The separate software checkpoint `native-dma/p2p-software-check` checks the effective P2P planes of named peers launched together on Linux and documents the corresponding bare-metal rule. [Launch contract and regression](p2p_pair/README.md#checking-a-p2p-launch-in-software)
 
+## Stage 3a. Ordering overlapping native DMA descriptors
+
+Enable `ordered_dma="1"` in the native accelerator XML when an accelerator can issue dependent memory requests. The socket accepts up to the configured number of read and write descriptors. It issues ordinary memory descriptors in **accelerator grant order**. A read and a write granted on the same clock edge execute read first. An accelerator that needs to read newly written data must obtain the write grant on an earlier edge. Two virtual addresses may map to the same physical words.
+
+```xml
+ordered_dma="1" split_dma_issue="1" disjoint_read_depth="2" disjoint_write_depth="2"
+```
+
+The XML attributes above illustrate the two-read, two-write configuration. The existing depth and split-issue controls also work with the ordered policy alone. The default for `ordered_dma` is zero. Existing `disjoint_dma="1"` accelerators can still issue independent reads and writes concurrently. The prior local checkpoint is `native-dma/p2p-software-check` at `1e3b930a9`. Stage 3a RTL and its tests are in `bbb91c6cd`.
+
+**What allows the next descriptor to issue.** The socket stores one direction bit per accepted descriptor. It finishes every translated fragment of the head descriptor before advancing. With two read slots, the final returned beat can release the head as soon as it is saved in its reserved slot. The IP can consume those saved bytes later. With one read slot, the final accelerator data handshake releases the head. Both choices protect WAR. A write releases the head after its last data beat enters the selected path. RAW and WAW then depend on what that path guarantees.
+
+| Memory path | Ordering point |
+| --- | --- |
+| Uncached AXI, classic or multi-outstanding proxy | Bit 7 of the reserved field on native `DMA_TO_DEV` reads requires the proxy to drain earlier posted AXI writes before accepting the read header. The proxy counts accepted AW through B and stops accepting AW at 255 pending responses. Writes from the proxy use one AXI ID and retain same-address write order. The count covers all writes on that proxy, so an unrelated writer can also delay a marked read. |
+| LLC, RECALL, or FULL without a private L2 | FULL falls back to RECALL. Requests for the same physical line from this socket use the same ordered NoC path to its home LLC. The wrapper accepts the earlier write data before the following read command. The cache services the same-line dependency. |
+| FULL with a private L2 | The private cache accepts the earlier write stream before the younger command and resolves same-line hazards. A read value that has reached the socket survives later writes even if the IP read port stalls. Cache flush and job completion use the existing FULL-mode protocol. |
+| Uncached AHB scratchpad | The AHB proxy completes the active write data phase on HREADY before servicing the subsequent request. The regression drives the production proxy with bus wait states. |
+
+The guarantee applies to ordinary reads and writes from **one native socket**. A posted write can still be waiting for its AXI response when the socket reports DONE. Synchronization with CPUs or other accelerators remains the caller's responsibility. The independent P2P producer and peer-plane software contract continue to apply to peer transfers. A test with two generated ordered-mode sockets exercises each supported pair of P2P planes.
+
+**Verification and comparison.** `run_dma_ordered_tb.sh` runs the overlapping-address suite in a compiled 64-bit Questa workspace. Select `--coherent` for MESI or Spandex and `--slm` for the AHB scratchpad. Use `ORDERED_DMA=true` with `run_dma_tb.sh` or the two-socket `p2p_pair/run.sh` to run their earlier workloads on this policy. The new oracle works in physical addresses and checks the old and new data on every read, including unaffected neighbors. Coverage includes simultaneous grants, a single-word overlap within a cache line, page aliases, fragmented descriptors, stalled IP data ports, AXI credit exhaustion, early DONE, active software reset and restart. The partial updates in the ordering suite are one native 64-bit word in a 128-bit line. The cache subword regression separately exercises narrower transfers.
+
+The matched disjoint comparison uses two read slots, two write slots and split issue. D1 transfers 64 read and 64 write beats. W1 transfers eight 8-beat writes plus two 8-beat reads. The table gives cycles from the first offer through delivery of all expected data and write beats on the scatter-gather run. AXI B drain before readback is outside the timing window on all variants. All three variants run the same address sequence, data oracle and memory model.
+
+| Path | D1, parent → ordered | W1, parent → ordered |
+| --- | ---: | ---: |
+| Uncached classic AXI | 156 → 164 | 251 → 292 |
+| Uncached multi-outstanding AXI | 90 → 164 | 260 → 292 |
+| MESI, LLC | 554 → 542 | 260 → 284 |
+| MESI, FULL with L2 | 1519 → 1464 | 918 → 993 |
+| Spandex, LLC | 718 → 700 | 330 → 360 |
+| Spandex, FULL with L2 | 1293 → 1472 | 722 → 810 |
+
+Matched Vivado 2023.2 out-of-context synthesis targets the VC707 at 10 ns. Both socket configurations include the TLB and two read and two write slots. The separate proxy runs use a 64-bit AXI port. The socket's measured LUT reduction depends on synthesis mapping. These estimates describe the individual blocks.
+
+| Scope | Slice LUTs, parent → Stage 3a | FFs, parent → Stage 3a | BRAM tiles | DSPs |
+| --- | ---: | ---: | ---: | ---: |
+| Socket and TLB, LLC disabled | 8810 → 8318 | 5442 → 5452 | 1 | 0 |
+| Socket and TLB, LLC enabled | 9074 → 8814 | 5457 → 5467 | 1 | 0 |
+| AXI proxy, classic | 1448 → 1563 | 384 → 392 | 0 | 0 |
+| AXI proxy, multi-outstanding | 1891 → 1891 | 680 → 680 | 0 | 0 |
+
+The sibling recovery kit `esp-native-dma-checkpoints/stage3a` contains the tagged source, pinned dependencies, raw simulation and synthesis reports, cycle and area CSVs, and replay instructions. The external FPGA memory link received a source review. Full-SoC execution, external-link simulation, integrated tile area and post-route timing remain open. The performance sensitivity of disjoint AXI traffic is a reason to evaluate physical-range tracking in Stage 3b.
+
 ## Recoverable implementations and comparison protocol
 
 Use one cumulative feature branch per implementation step. Cut each branch from the preceding accepted checkpoint. Give every accepted RTL revision an annotated tag. Keep tags at their original commits and pin dependent repositories through their ESP gitlinks. Use a separate commit for measurements so a report edit does not change the hardware reference. The stage 1 checkpoint includes its report, and its RTL matches `8cd731442`.
@@ -214,6 +259,7 @@ Use one cumulative feature branch per implementation step. Cut each branch from 
 | `native-dma/split-issue` | RTL `c4256cf3a` | Independent read and write issue FSMs, one disjoint descriptor per direction |
 | `native-dma/stage2a` | RTL `0ac4a40eb` | Two disjoint reads and one write, ordered delivery across the supported coherence modes |
 | `native-dma/stage2b` | RTL `ab61b0207` | Independently selectable depths of one or two for disjoint reads and writes |
+| `native-dma/stage3a` | RTL `bbb91c6cd` | Grant-ordered ordinary memory descriptors with physical overlap, including both AXI proxy modes |
 
 The local recovery kit is in the sibling directory `esp-native-dma-checkpoints/stage1`. It contains Git bundles for ESP, both cache repositories and the Stratus headers, a full-SHA checkpoint manifest, generated simulation inputs and the Spandex RTL used in validation, logs and the two socket area report pairs. Run its `restore.sh <tag> <new-directory>` to recover a version with the matching cache sources. Run its `replay.sh` to rebuild the native regressions from that checkout. Each run gets its own output directory. The split checkpoint has its own offline kit in `esp-native-dma-checkpoints/split-issue`, with both tagged source trees, the matched test harness, the raw reports and the paired measurements. The queued-read branch starts at `native-dma/split-issue` and retains both issue controllers.
 
