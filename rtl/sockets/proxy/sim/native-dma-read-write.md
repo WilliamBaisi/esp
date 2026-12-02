@@ -244,6 +244,48 @@ Matched Vivado 2023.2 out-of-context synthesis targets the VC707 at 10 ns. Both 
 
 The sibling recovery kit `esp-native-dma-checkpoints/stage3a` contains the tagged source, pinned dependencies, raw simulation and synthesis reports, cycle and area CSVs, and replay instructions. The external FPGA memory link received a source review. Full-SoC execution, external-link simulation, integrated tile area and post-route timing remain open. The performance sensitivity of disjoint AXI traffic is a reason to evaluate physical-range tracking in Stage 3b.
 
+## Stage 3b. Overlap-aware native DMA
+
+Set `range_dma="1"` in the accelerator XML to let independent memory reads and writes proceed while preserving grant order for overlapping physical data. For two read descriptors, two write descriptors and separate issue FSMs, use the following attributes.
+
+```xml
+range_dma="1" split_dma_issue="1" disjoint_read_depth="2" disjoint_write_depth="2"
+```
+
+Each read/write pair records which descriptor received its grant first. A simultaneous grant puts the read first. The socket compares the complete descriptors, including later fragments. With scatter-gather disabled it compares the inclusive address intervals directly. With scatter-gather enabled it uses idle cycles of the TLB RAM to compare translated page segments, including aliases through different virtual pages. Ordinary translation and page-table writes retain priority. For descriptors spanning R and W pages, proving independence can take R × W segment comparisons. A younger descriptor can also proceed when the older one retires. A wrapped interval or two transfers touching the same native beat receive conservative ordering. Same-direction queues retain their existing order. The Stage 3a rules for read capture, posted writes, DONE, and P2P still apply.
+
+For an uncached native read the socket sets reserved bits 7 and 4. Bit 7 requests ordering. Bit 4 allows the AXI proxy to issue the read once its complete packet range is disjoint from the pending writes. The memory tile tracks the lowest and highest byte of every outstanding AXI write burst collectively, from AW acceptance through B. This single interval can delay a read in a hole between two writes until the responses drain. It keeps the per-proxy state bounded as the number of writes increases. A proxy with range tracking disabled applies the Stage 3a drain to these marked packets. The SoC generator selects the range check for memory DMA proxies when an instantiated native accelerator opts in. The coherence paths continue to use their existing cache ordering protocols.
+
+**Verification.** Run `RANGE_DMA=true` with `run_dma_ordered_tb.sh` and use the same cache and scratchpad switches as Stage 3a. H6 stalls a fragmented read and issues a younger write aliasing only a later page. H7 holds AXI B and checks that an adjacent disjoint read finishes and a partially overlapping one waits. H8 posts two writes and reads the older one's address while both responses are held. The AXI slave checks every issued AR against the actual outstanding AW bursts and makes written data visible at B. A separate scoreboard test covers disjoint noncontiguous page maps, a later-page alias, slot reuse and address wrap at 32-, 40- and 64-bit physical address widths with 32-, 64- and 128-bit DMA beats. The full socket/cache path was tested at 64-bit DMA width.
+
+The acceptance matrix passed 406 simulations, including 192 hazard configurations, 48 overlap-throughput runs, 48 controls for the previous policies, and 16 generated two-socket P2P cases. Four deliberately defective variants failed their targeted checks. SocketGen produced the expected configuration in all 64 combinations of policy, split issue and queue depth. The local RTL revision is `9604a709d` and the additional matched-overlap benchmark is `19586d459`.
+
+**Matched disjoint workload.** These are simulated cycles with scatter-gather, two slots per direction and split issue. D1 transfers 1,024 bytes and W1 transfers 640 bytes. The original disjoint implementation and Stage 3a both have same-revision, cycle-matched controls. All variants use the Stage 3a timing window defined above.
+
+| Path | D1 disjoint / 3a / 3b | W1 disjoint / 3a / 3b |
+| --- | ---: | ---: |
+| Uncached classic AXI | 156 / 164 / 156 | 251 / 292 / 251 |
+| Uncached multi-outstanding AXI | 90 / 164 / 90 | 260 / 292 / 216 |
+| MESI, LLC | 554 / 542 / 554 | 260 / 284 / 260 |
+| MESI, FULL with L2 | 1519 / 1464 / 1519 | 918 / 993 / 918 |
+| Spandex, LLC | 718 / 700 / 718 | 330 / 360 / 330 |
+| Spandex, FULL with L2 | 1293 / 1472 / 1293 | 722 / 810 / 722 |
+
+With the same 64-beat read/write pair on uncached multi-outstanding AXI, sharing 32 beats or all 64 beats took 164 cycles under both ordering policies. Run `DMA_OVERLAP_PERF=true` with `run_dma_ordered_tb.sh` for these matched partial- and full-overlap measurements on each path. Conservative and range-aware policies also matched cycle-for-cycle across all 48 partial- and full-overlap measurements. The readback and data checks run outside the timing window.
+
+On disjoint D1, uncached multi-outstanding AXI recovered all 74 cycles lost to conservative ordering. On the MESI FULL path D1 took 55 more cycles than Stage 3a, and W1 took 75 fewer. Runtime gains depend on request timing and the selected memory path.
+
+**Area.** These are Vivado 2023.2 out-of-context estimates for VC707 with a 10 ns target. The middle column measures the current source with the new feature off and Stage 3a ordering on. The left column uses the tagged predecessor. Synthesis mapping also changes with the new feature disabled.
+
+| Scope | Stage 3a LUT / FF | Stage 3b off LUT / FF | Stage 3b on LUT / FF | Stage 3b on WNS |
+| --- | ---: | ---: | ---: | ---: |
+| Socket and TLB, LLC disabled | 8318 / 5452 | 8641 / 5452 | 9702 / 5851 | 3.384 ns |
+| Socket and TLB, LLC enabled | 8814 / 5467 | 9077 / 5469 | 9366 / 5875 | 3.384 ns |
+| AXI proxy, classic | 1563 / 392 | 1652 / 392 | 1735 / 457 | 5.282 ns |
+| AXI proxy, multi-outstanding | 1891 / 680 | 1954 / 680 | 2248 / 747 | 5.074 ns |
+
+Each socket configuration used one BRAM tile. The proxy used zero. All configurations used zero DSPs. The sibling kit `esp-native-dma-checkpoints/stage3b` contains the tagged source and dependencies, simulation logs, matched disjoint and overlap cycle counts, raw synthesis reports and replay scripts. Its memory-tile elaboration checks cover configurations with and without an instantiated range-aware accelerator. Full-SoC application execution, routed timing and board measurements are separate milestones.
+
 ## Recoverable implementations and comparison protocol
 
 Use one cumulative feature branch per implementation step. Cut each branch from the preceding accepted checkpoint. Give every accepted RTL revision an annotated tag. Keep tags at their original commits and pin dependent repositories through their ESP gitlinks. Use a separate commit for measurements so a report edit does not change the hardware reference. The stage 1 checkpoint includes its report, and its RTL matches `8cd731442`.
@@ -260,6 +302,7 @@ Use one cumulative feature branch per implementation step. Cut each branch from 
 | `native-dma/stage2a` | RTL `0ac4a40eb` | Two disjoint reads and one write, ordered delivery across the supported coherence modes |
 | `native-dma/stage2b` | RTL `ab61b0207` | Independently selectable depths of one or two for disjoint reads and writes |
 | `native-dma/stage3a` | RTL `bbb91c6cd` | Grant-ordered ordinary memory descriptors with physical overlap, including both AXI proxy modes |
+| `native-dma/stage3b` | RTL `9604a709d` | Physical dependency tracking in the native socket and disjoint bypass of posted writes in the AXI proxy |
 
 The local recovery kit is in the sibling directory `esp-native-dma-checkpoints/stage1`. It contains Git bundles for ESP, both cache repositories and the Stratus headers, a full-SHA checkpoint manifest, generated simulation inputs and the Spandex RTL used in validation, logs and the two socket area report pairs. Run its `restore.sh <tag> <new-directory>` to recover a version with the matching cache sources. Run its `replay.sh` to rebuild the native regressions from that checkout. Each run gets its own output directory. The split checkpoint has its own offline kit in `esp-native-dma-checkpoints/split-issue`, with both tagged source trees, the matched test harness, the raw reports and the paired measurements. The queued-read branch starts at `native-dma/split-issue` and retains both issue controllers.
 
