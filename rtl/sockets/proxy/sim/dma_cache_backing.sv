@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // External memory link for a 128-bit cache line carried in two 64-bit beats.
-module dma_cache_backing(input logic clk, rst, req_valid, rsp_ready,
+module dma_cache_backing #(parameter int alias_page = 0) (input logic clk, rst, req_valid, rsp_ready,
                          input logic [63:0] req_data,
                          output logic rsp_valid, output logic [63:0] rsp_data);
     logic [63:0] memory[bit [31:0]];
@@ -12,6 +12,7 @@ module dma_cache_backing(input logic clk, rst, req_valid, rsp_ready,
         if (memory.exists(a)) return memory[a];
         if (a >= 'h10000000 && a < 'h10000040) begin
             chunk = (a - 'h10000000) / 8;
+            if (alias_page && chunk == 7) chunk = 1;
             return (chunk[0] ? 64'h80000000 : 64'h40000000) + (chunk << 20);
         end
         return {a, ~a};

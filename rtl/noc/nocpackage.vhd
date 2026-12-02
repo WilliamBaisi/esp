@@ -74,17 +74,18 @@ package nocpackage is
   -- [3:0]   HPROT (as in AHB)
   -- [5:4]   Size encoding for DMA subword writes (00=B,01=HW,10=W,11=DW)
   -- [6]     Size override valid for DMA writes
-  -- [7]     Reserved
+  -- [7]     Ordered DMA_TO_DEV read: drain older posted writes at this destination
   -- Diagram (reserved[7:0]):
   --   7       6       5:4         3:0
   -- +-----+-------+-----------+---------+
-  -- |  r  | sizev | size[1:0] |  HPROT  |
+  -- | ord | sizev | size[1:0] |  HPROT  |
   -- +-----+-------+-----------+---------+
   constant DMA_HDR_PROT_LSB        : natural := 0;
   constant DMA_HDR_PROT_MSB        : natural := 3;
   constant DMA_HDR_SIZE_LSB        : natural := 4;
   constant DMA_HDR_SIZE_MSB        : natural := 5;
   constant DMA_HDR_SIZE_VALID_BIT  : natural := 6;
+  constant DMA_HDR_ORDERED_READ_BIT : natural := 7;
 
   -- DMA-plane transaction ID, anchored just below the reserved field. Width
   -- shrinks to fit whatever room is left after DMA_MCAST_WINDOW_WIDTH (the

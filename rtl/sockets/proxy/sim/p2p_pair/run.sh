@@ -27,6 +27,9 @@ socketgen=$PWD/socketgen
 acc=tech/acc/p2pprobe_rtl
 mkdir -p "$socgen" "$socketgen" "$acc/p2pprobe_rtl_basic_dma64" tech/sccs axi
 cp "$testdir/endpoint.xml" "$acc/p2pprobe_rtl.xml"
+if [[ ${ORDERED_DMA:-false} == true ]]; then
+    sed -i 's/disjoint_dma="1"/ordered_dma="1"/' "$acc/p2pprobe_rtl.xml"
+fi
 cp "$repo/socs/$board/"{Makefile,top.vhd} board/
 sed 's/^#CONFIG_CACHE_EN is not set$/CONFIG_CACHE_EN = y/' \
     "$repo/socs/defconfig/esp_${board}_defconfig" > "$socgen/.esp_config"

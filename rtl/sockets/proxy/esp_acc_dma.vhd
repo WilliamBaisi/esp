@@ -65,7 +65,8 @@ entity esp_acc_dma is
     split_dma_issue    : boolean                              := false;
     disjoint_read_depth : integer range 1 to 2                := 1;
     disjoint_write_depth : integer range 1 to 2               := 1;
-    independent_p2p_write : boolean                          := true);
+    independent_p2p_write : boolean                          := true;
+    ordered_dma        : boolean                              := false);
   port (
     rst           : in  std_ulogic;
     clk           : in  std_ulogic;
@@ -145,7 +146,7 @@ end esp_acc_dma;
 architecture rtl of esp_acc_dma is
 
 
-  -- Descriptor slots for accelerators that opt into disjoint DMA.
+  -- Descriptor slots for accelerators that opt into disjoint or ordered DMA.
   -- The transmitter borrows the existing TLB for one fragment at a time.
   type dma_descriptor is record
     valid     : std_ulogic;
@@ -155,10 +156,11 @@ architecture rtl of esp_acc_dma is
   end record;
   constant empty_descriptor : dma_descriptor :=
     ('0', (others => '0'), (others => '0'), (others => '0'));
-  constant SPLIT_ISSUE_ENABLED : boolean := disjoint_dma and split_dma_issue;
-  constant QUEUED_READS : boolean := disjoint_dma and disjoint_read_depth = 2;
+  constant DESCRIPTOR_DMA : boolean := disjoint_dma or ordered_dma;
+  constant SPLIT_ISSUE_ENABLED : boolean := DESCRIPTOR_DMA and split_dma_issue;
+  constant QUEUED_READS : boolean := DESCRIPTOR_DMA and disjoint_read_depth = 2;
   signal any_reads, read_space, read_eligible, capture_read, capture_write : std_ulogic;
-  constant QUEUED_WRITES : boolean := disjoint_dma and disjoint_write_depth = 2;
+  constant QUEUED_WRITES : boolean := DESCRIPTOR_DMA and disjoint_write_depth = 2;
   signal waiting_write : dma_descriptor;
   signal write_space, final_write_beat : std_ulogic;
   signal fragment_units : unsigned(31 downto 0);
@@ -178,6 +180,7 @@ architecture rtl of esp_acc_dma is
   signal disjoint_busy, disjoint_mode, plain_requests : std_ulogic;
   signal accept_read, accept_write, prefer_write : std_ulogic;
   signal read_sent, read_retired, write_retired : std_ulogic;
+  signal allow_read, allow_write, final_read_capture : std_ulogic;
   signal issue_read, issue_write, legacy_rd_grant, legacy_wr_grant : std_ulogic;
 
   -- A long write may occupy the shared request FIFO only until the next
@@ -683,7 +686,7 @@ begin  -- rtl
   -- Consumer-side P2P reads use ordered service. An independent producer
   -- may occupy the write data port while ordinary reads are admitted.
   -- Qualify the per-request sidebands with valid: idle ports are don't-care.
-  plain_requests <= '1' when disjoint_dma and tlb_entries /= 0
+  plain_requests <= '1' when DESCRIPTOR_DMA and tlb_entries /= 0
     and bankreg(P2P_REG)(P2P_BIT_SRC_IS_P2P) = '0'
     and (independent_p2p_write or bankreg(P2P_REG)(P2P_BIT_DST_IS_P2P) = '0')
     and (admitted_rd_request = '0' or unsigned(rd_source) = 0)
@@ -705,14 +708,54 @@ begin  -- rtl
   rd_grant <= accept_read when disjoint_mode = '1' else legacy_rd_grant;
   memory_wr_grant <= accept_write when disjoint_mode = '1' else legacy_wr_grant;
 
-  issue_read <= read_eligible when disjoint_mode = '1' else
+  -- The data slots supply capacity/backpressure. This FIFO records only their
+  -- relative acceptance order. On a double grant the read precedes the write.
+  ordered_issue: if ordered_dma generate
+    constant depth : positive := disjoint_read_depth + disjoint_write_depth;
+    signal directions : std_logic_vector(0 to depth - 1);
+    signal head, tail : natural range 0 to depth - 1;
+    signal read_launched : std_ulogic;
+  begin
+    allow_read <= not directions(head) and not read_launched;
+    allow_write <= directions(head);
+    process(clk, rst)
+      variable next_tail : natural range 0 to depth - 1;
+    begin
+      if rst = '0' then
+        head <= 0;
+        tail <= 0;
+        directions <= (others => '0');
+        read_launched <= '0';
+      elsif rising_edge(clk) then
+        if read_sent = '1' and read_desc.remaining = 0 then read_launched <= '1'; end if;
+        if final_read_capture = '1' then read_launched <= '0'; end if;
+        if (final_read_capture or final_write_beat) = '1' then head <= (head + 1) mod depth; end if;
+        next_tail := tail;
+        if accept_read = '1' then
+          directions(next_tail) <= '0';
+          next_tail := (next_tail + 1) mod depth;
+        end if;
+        if accept_write = '1' then
+          directions(next_tail) <= '1';
+          next_tail := (next_tail + 1) mod depth;
+        end if;
+        tail <= next_tail;
+      end if;
+    end process;
+  end generate;
+  unordered_issue: if not ordered_dma generate
+    allow_read <= '1';
+    allow_write <= '1';
+  end generate;
+
+  issue_read <= read_eligible and allow_read when disjoint_mode = '1' else
                 '0' when dma_state = running and plain_requests = '1' else admitted_rd_request;
-  issue_write <= write_desc.valid when disjoint_mode = '1' else
+  issue_write <= write_desc.valid and allow_write when disjoint_mode = '1' else
                  '0' when dma_state = running and plain_requests = '1' else memory_wr_request;
 
   llc_read <= '1' when coherence = ACC_COH_LLC or coherence = ACC_COH_RECALL else '0';
 
-  llc_reply_buffer: if disjoint_dma and not QUEUED_READS and CFG_LLC_ENABLE /= 0 generate
+  llc_reply_buffer: if DESCRIPTOR_DMA and not QUEUED_READS and CFG_LLC_ENABLE /= 0 generate
     type reply_memory is array (0 to LLC_READ_FLITS - 1) of dma_noc_flit_type;
     signal words : reply_memory;
     signal write_ptr, read_ptr : unsigned(log2(LLC_READ_FLITS) downto 0);
@@ -750,7 +793,7 @@ begin  -- rtl
       end if;
     end process;
   end generate;
-  no_llc_reply_buffer: if not disjoint_dma or QUEUED_READS or CFG_LLC_ENABLE = 0 generate
+  no_llc_reply_buffer: if not DESCRIPTOR_DMA or QUEUED_READS or CFG_LLC_ENABLE = 0 generate
     buffered_data <= (others => '0');
     buffered_pop <= '0';
     buffered_valid <= '0';
@@ -801,6 +844,7 @@ begin  -- rtl
   end process;
 
   one_read: if not QUEUED_READS generate
+    final_read_capture <= read_retired when read_desc.remaining = 0 else '0';
     any_reads <= read_desc.valid;
     read_space <= not read_desc.valid;
     read_eligible <= read_desc.valid when read_reply = no_reply else '0';
@@ -933,6 +977,8 @@ begin  -- rtl
     input_tail <= '1' when get_preamble(DMA_NOC_FLIT_SIZE, dma_noc_flit_pad & dma_rcv_data_out_int)
                           = PREAMBLE_TAIL else '0';
     queue_rx_pop <= take_header or take_data;
+    -- This beat is irrevocably saved in the reserved slot even if the IP stalls.
+    final_read_capture <= take_data and input_tail when descriptors(incoming).remaining = 0 else '0';
 
     receive: process(clk, rst)
     begin
@@ -1189,6 +1235,7 @@ begin  -- rtl
                         coherence, local_y, local_x, p2p_load, p2p_store, p2p_mcast_ndests, source_r, dma_tran_id)
     variable msg_type : noc_msg_type;
     variable header_v : dma_noc_flit_type;
+    variable memory_reserved : reserved_field_type;
     variable tmp : std_logic_vector(63 downto 0);
     variable address : addr_t;
     variable offset : std_logic_vector(WPF_BITS - 1 downto 0);
@@ -1280,7 +1327,9 @@ begin  -- rtl
     end if;
 
     header_v := (others => '0');
-    header_v := create_header(DMA_NOC_FLIT_SIZE, local_y, local_x, mem_y, mem_x, msg_type, hprot);
+    memory_reserved := hprot;
+    if ordered_dma and msg_type = DMA_TO_DEV then memory_reserved(DMA_HDR_ORDERED_READ_BIT) := '1'; end if;
+    header_v := create_header(DMA_NOC_FLIT_SIZE, local_y, local_x, mem_y, mem_x, msg_type, memory_reserved);
     -- Coherent headers keep their protocol-defined reserved bits.
     if msg_type = DMA_TO_DEV or msg_type = DMA_FROM_DEV then
       header_v := set_dma_tran_id(header_v, dma_tran_id);

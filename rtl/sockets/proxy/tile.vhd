@@ -844,7 +844,8 @@ package tile is
       split_dma_issue    : boolean := false;
       disjoint_read_depth : integer range 1 to 2 := 1;
       disjoint_write_depth : integer range 1 to 2 := 1;
-      independent_p2p_write : boolean := true);
+      independent_p2p_write : boolean := true;
+      ordered_dma        : boolean := false);
     port (
       rst                           : in  std_ulogic;
       clk                           : in  std_ulogic;

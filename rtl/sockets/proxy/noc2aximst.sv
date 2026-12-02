@@ -109,6 +109,9 @@ module noc2aximst #(
     localparam int DMA_HDR_SIZE_LSB = 4;
     localparam int DMA_HDR_SIZE_MSB = 5;
     localparam int DMA_HDR_SIZE_VALID_BIT = 6;
+    localparam int DMA_HDR_RESERVED_LSB = DMA_NOC_FLIT_SIZE - `PREAMBLE_WIDTH -
+        4*GLOB_YX_WIDTH - `MSG_TYPE_WIDTH - `RESERVED_WIDTH;
+    localparam int DMA_HDR_ORDERED_READ_BIT = 7; // nocpackage.vhd
 
 
     logic [                 DMA_NOC_FLIT_SIZE-1 : 0] dma_header;
@@ -263,14 +266,15 @@ module noc2aximst #(
     logic [                              2:0] dma_ar_prot;
     logic [                              1:0] dma_ar_id;
 
-    // RAW fix: writes are posted (no B wait), and AW/AR take independent
-    // paths below this port, so a younger read's AR could reach memory
-    // before an older write commits. pending_writes counts outstanding
-    // AW's; a newly dequeued read's AR (and its continuations) wait for it.
-
-    // Known gap: a younger write can still overtake an older in-flight read
-    // (WAR direction), unaddressed; a per-address CAM is the precise fix.
+    // AW and AR are independent. Count posted writes through their B response.
+    // A marked DMA read waits at header admission. The multi-OT AR path also
+    // waits for prior writes. Ordered sockets capture an older read locally
+    // before they introduce a younger write.
     logic [                              7:0] pending_writes;
+    // Never wrap to zero while older AXI write responses are outstanding.
+    wire                                      aw_credit = !(&pending_writes);
+    wire                                      ordered_read_head = dma_head_msg == DMA_TO_DEV &&
+        pad_dma_rcv_data_out[DMA_HDR_RESERVED_LSB + DMA_HDR_ORDERED_READ_BIT];
     wire                                      aw_hs = AW_VALID & AW_READY;
     wire                                      b_hs = B_VALID & B_READY;
 
@@ -344,6 +348,7 @@ module noc2aximst #(
                     next_state    = RECEIVE_ADDRESS;
                 end else if (dma_rcv_empty == 1'b0 &&
                              (!dma_head_is_read || ctx_alloc_avail) &&
+                             (!ordered_read_head || pending_writes == '0) &&
                              (!MULTI_OT || coherence_req_empty)) begin
                     // ctx_alloc_avail gates reads only (writes never allocate
                     // a context, so gating them too would stall for no reason).
@@ -498,7 +503,7 @@ module noc2aximst #(
 
             WRITE_REQUEST: begin
                 ns.aw_valid = 1'b1;
-                if (AW_READY == 1'b1) begin
+                if (aw_hs) begin
                     if (cs.msg == AHB_WR && ARCH_BITS == 64) next_state = WRITE_DATA_EDCL;
                     else next_state = WRITE_DATA;
                     ns.aw_valid = 1'b0;
@@ -627,10 +632,8 @@ module noc2aximst #(
                 // forwarding from there; this FSM returns to RECEIVE_HEADER
                 // once the last AR is accepted.
                 if (!MULTI_OT) begin
-                    // Classic single-outstanding path, unchanged: hold AR,
-                    // then walk to header/data emission in this same FSM.
-                    // Deliberately carries no RAW gate, so with the switch off
-                    // this read path behaves as before.
+                    // A marked read drained pending B responses at header admission.
+                    // Hold AR, then emit the header and data in this FSM.
                     ns.ar_valid = 1'b1;
                     if (AR_READY == 1'b1) begin
                         if (cs.burst_flag == 0) begin
@@ -754,7 +757,7 @@ module noc2aximst #(
 
             DMA_WRITE_REQUEST: begin
                 ns.aw_valid = 1'b1;
-                if (AW_READY == 1'b1) begin
+                if (aw_hs) begin
                     if (cs.msg == REQ_DMA_WRITE && eth_dma == 1) next_state = DMA_WRITE_DATA_ETH;
                     else begin
                         if (cs.coh_dma_flag) next_state = DMA_WRITE_DATA_COH;
@@ -1107,7 +1110,7 @@ module noc2aximst #(
     assign AR_SIZE  = dma_ar_valid ? dma_ar_size : cs.ar_size;
     assign AR_PROT  = dma_ar_valid ? dma_ar_prot : cs.ar_prot;
     assign AR_ID    = dma_ar_valid ? dma_ar_id : mst_index;
-    assign AW_VALID = cs.aw_valid;
+    assign AW_VALID = cs.aw_valid && aw_credit;
     assign AW_ADDR  = cs.aw_addr;
     assign AW_LEN   = cs.aw_len;
     assign AW_SIZE  = cs.aw_size;

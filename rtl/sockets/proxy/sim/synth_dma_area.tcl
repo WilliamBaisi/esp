@@ -3,8 +3,8 @@
 
 # From a VC707 build with generated SoCGen/SocketGen packages:
 # vivado -mode batch -source <path>/synth_dma_area.tcl -tclargs . results
-if {$argc < 2 || $argc > 3 || ($argc == 3 && [lindex $argv 2] ni {"split-issue" "queued-reads" "queued-writes-r1" "queued-writes-r2" "peer-writes"})} {
-    error "Expected board directory, output directory and optional split-issue, queued-reads, queued-writes-r1/r2, or peer-writes"
+if {$argc < 2 || $argc > 3 || ($argc == 3 && [lindex $argv 2] ni {"split-issue" "queued-reads" "queued-writes-r1" "queued-writes-r2" "peer-writes" "ordered-dma"})} {
+    error "Expected board directory, output directory and optional split-issue, queued-reads, queued-writes-r1/r2, peer-writes, or ordered-dma"
 }
 set board [file normalize [lindex $argv 0]]
 set results [file normalize [lindex $argv 1]]
@@ -42,6 +42,8 @@ foreach mode {false true} {
         if {[lindex $argv 2] eq "queued-reads"} {
             set depth [expr {$mode ? 2 : 1}]
             set generics [list disjoint_dma=true split_dma_issue=true disjoint_read_depth=$depth]
+        } elseif {[lindex $argv 2] eq "ordered-dma"} {
+            set generics [list ordered_dma=$mode disjoint_dma=true split_dma_issue=true disjoint_read_depth=2 disjoint_write_depth=2]
         } elseif {[lindex $argv 2] eq "peer-writes"} {
             set generics [list disjoint_dma=true split_dma_issue=true disjoint_read_depth=2 disjoint_write_depth=2 independent_p2p_write=$mode]
         } elseif {[regexp {^queued-writes-r([12])$} [lindex $argv 2] -> reads]} {

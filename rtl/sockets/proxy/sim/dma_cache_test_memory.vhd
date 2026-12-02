@@ -11,7 +11,7 @@ use work.amba.all;
 use work.genacc.all;
 
 entity dma_cache_test_memory is
-  generic (private_l2, disjoint_dma : boolean; read_depth : integer range 1 to 2 := 1);
+  generic (private_l2, disjoint_dma : boolean; read_depth : integer range 1 to 2 := 1; alias_page : integer := 0);
   port (
     clk, rst, rd_cmd, wr_cmd : in std_ulogic;
     length, address : in addr_t;
@@ -39,6 +39,7 @@ architecture test of dma_cache_test_memory is
   signal link_valid, rsp_valid, rsp_ready : std_ulogic;
   signal link_data, rsp_data : std_logic_vector(CFG_MEM_LINK_BITS - 1 downto 0);
   component dma_cache_backing
+    generic (alias_page : integer := 0);
     port (clk, rst, req_valid, rsp_ready : in std_logic;
           req_data : in std_logic_vector(63 downto 0);
           rsp_valid : out std_logic; rsp_data : out std_logic_vector(63 downto 0));
@@ -134,5 +135,5 @@ begin
       dma_snd_wrreq => rx_push, dma_snd_data_in => rx_in, dma_snd_full => rx_full,
       ext_req_ready => '1', ext_req_valid => link_valid, ext_req_data => link_data,
       ext_rsp_ready => rsp_ready, ext_rsp_valid => rsp_valid, ext_rsp_data => rsp_data, mon_cache => open);
-  mem: dma_cache_backing port map (clk, rst, link_valid, rsp_ready, link_data, rsp_valid, rsp_data);
+  mem: dma_cache_backing generic map (alias_page => alias_page) port map (clk, rst, link_valid, rsp_ready, link_data, rsp_valid, rsp_data);
 end;

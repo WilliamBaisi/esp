@@ -7,7 +7,8 @@
 module dma_axi_test_memory
     import esp_global_sv::*;
     import noc2aximst_pkg::*;
-#(parameter int multi_ot = 1, parameter int accept_two_reads = 0) (
+#(parameter int multi_ot = 1, parameter int accept_two_reads = 0, parameter int order_test = 0,
+  parameter int check_order = 0, parameter int stress_credits = 0) (
     input  logic clk, rst, req_push, rsp_pop, delay_b,
     input  logic [DMA_NOC_FLIT_SIZE-1:0] req_data,
     output logic req_full, rsp_empty,
@@ -71,11 +72,14 @@ module dma_axi_test_memory
     // AW IDs and response release cycles are kept in issue order, independently
     // of WLAST. Other tests use the original one-burst, immediate-B target.
     int unsigned cycle, aw_count, wlast_count, b_count;
-    int unsigned release_cycle[2];
-    logic [1:0] response_id[2];
-    wire aw_ready = write_left == 0 && aw_count - b_count < (delay_b ? 2 : 1);
-    assign b_valid = b_count != wlast_count && cycle >= release_cycle[b_count % 2];
-    assign b_id = response_id[b_count % 2];
+    localparam int RESPONSE_DEPTH = stress_credits ? 256 : 2;
+    int unsigned release_cycle[RESPONSE_DEPTH];
+    int unsigned unblock_cycle;
+    logic [1:0] response_id[RESPONSE_DEPTH];
+    wire aw_ready = write_left == 0 && aw_count - b_count < (delay_b ? RESPONSE_DEPTH : 1);
+    assign b_valid = b_count != wlast_count && cycle >= release_cycle[b_count % RESPONSE_DEPTH] &&
+                     (!stress_credits || (unblock_cycle != 0 && cycle >= unblock_cycle));
+    assign b_id = response_id[b_count % RESPONSE_DEPTH];
     assign two_writes = aw_count - b_count == 2;
     assign writes_drained = aw_count == b_count;
     wire r_valid = read_left != 0 && latency == 0;
@@ -96,10 +100,14 @@ module dma_axi_test_memory
     );
 
     logic [63:0] memory[bit [31:0]];
+    logic [63:0] posted_data[RESPONSE_DEPTH][256];
+    logic [31:0] posted_addr[RESPONSE_DEPTH];
+    int unsigned posted_beats[RESPONSE_DEPTH];
     function automatic logic [63:0] load_word(input logic [31:0] addr);
         int unsigned chunk;
         if (addr >= 32'h10000000 && addr < 32'h10000040) begin
             chunk = (addr - 32'h10000000) / 8;
+            if (order_test && chunk == 7) chunk = 1;
             return (chunk[0] ? 64'h80000000 : 64'h40000000) + (chunk << 20);
         end
         if (memory.exists(addr)) return memory[addr];
@@ -115,6 +123,7 @@ module dma_axi_test_memory
             write_left <= 0;
             latency <= 0;
             cycle <= 0;
+            unblock_cycle <= 0;
             aw_count <= 0;
             wlast_count <= 0;
             b_count <= 0;
@@ -133,6 +142,8 @@ module dma_axi_test_memory
                 read_addr <= read_addr + 8;
                 read_left <= read_left - 1;
             end
+            if (check_order && ar_valid)
+                assert (aw_count == b_count) else $fatal(1, "ordered AR before older B");
             if (ar_valid && ar_ready) begin
                 if (read_left == 0) begin
                     read_addr <= ar_addr;
@@ -148,20 +159,35 @@ module dma_axi_test_memory
                 end
             end
             cycle <= cycle + 1;
-            if (b_ready && b_valid) b_count <= b_count + 1;
+            if (stress_credits && aw_count == 255 && unblock_cycle == 0)
+                unblock_cycle <= cycle + 64;
+            if (stress_credits && aw_valid && aw_ready)
+                assert (aw_count - b_count < 255) else $fatal(1, "posted-write count overflow");
+            if (b_ready && b_valid) begin
+                if (order_test)
+                    for (int k = 0; k < posted_beats[b_count % RESPONSE_DEPTH]; k++)
+                        memory[posted_addr[b_count % RESPONSE_DEPTH] + 8*k] = posted_data[b_count % RESPONSE_DEPTH][k];
+                b_count <= b_count + 1;
+            end
             if (aw_valid && aw_ready) begin
+                if (order_test) begin
+                    posted_addr[aw_count % RESPONSE_DEPTH] <= aw_addr;
+                    posted_beats[aw_count % RESPONSE_DEPTH] <= int'(aw_len) + 1;
+                end
                 write_addr <= aw_addr;
                 write_left <= int'(aw_len) + 1;
-                response_id[aw_count % 2] <= aw_id;
+                response_id[aw_count % RESPONSE_DEPTH] <= aw_id;
                 aw_count <= aw_count + 1;
             end else if (write_beat) begin
                 assert (w_strb == '1 && w_last == (write_left == 1))
                     else $fatal(1, "invalid write strobes or AXI burst boundary");
-                memory[write_addr] = w_data;
+                if (order_test)
+                    posted_data[wlast_count % RESPONSE_DEPTH][posted_beats[wlast_count % RESPONSE_DEPTH] - write_left] <= w_data;
+                else memory[write_addr] = w_data;
                 write_addr <= write_addr + 8;
                 write_left <= write_left - 1;
                 if (w_last) begin
-                    release_cycle[wlast_count % 2] <= cycle + (delay_b ? 48 : 0);
+                    release_cycle[wlast_count % RESPONSE_DEPTH] <= cycle + (delay_b ? 48 : 0);
                     wlast_count <= wlast_count + 1;
                 end
             end
