@@ -764,7 +764,8 @@ package tile is
         narrow_noc          : integer; 
         cacheline           : integer;
         this_coh_flit_size  : integer;
-        dma_multi_ot        : integer);
+        dma_multi_ot        : integer;
+        dma_range_check     : integer := 0);
       port (
         ACLK        : in std_ulogic;
         ARESETn     : in std_ulogic;
@@ -845,7 +846,8 @@ package tile is
       disjoint_read_depth : integer range 1 to 2 := 1;
       disjoint_write_depth : integer range 1 to 2 := 1;
       independent_p2p_write : boolean := true;
-      ordered_dma        : boolean := false);
+      ordered_dma        : boolean := false;
+      range_dma          : boolean := false);
     port (
       rst                           : in  std_ulogic;
       clk                           : in  std_ulogic;
@@ -963,7 +965,11 @@ package tile is
       dma_address          : out std_logic_vector(GLOB_PHYS_ADDR_BITS - 1 downto 0);
       dma_length           : out std_logic_vector(31 downto 0);
       -- Return to arbitration after dispatching one translated fragment.
-      single_fragment      : in  std_ulogic := '0');
+      single_fragment      : in  std_ulogic := '0';
+      probe_request : in std_ulogic := '0';
+      probe_page : in std_logic_vector(log2xx(tlb_entries)-1 downto 0) := (others => '0');
+      probe_grant : out std_ulogic;
+      probe_base : out std_logic_vector(GLOB_PHYS_ADDR_BITS-1 downto 0));
   end component;
 
   component tile_dvfs

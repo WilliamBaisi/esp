@@ -3,8 +3,8 @@
 
 # From a VC707 build with generated SoCGen/SocketGen packages:
 # vivado -mode batch -source <path>/synth_dma_area.tcl -tclargs . results
-if {$argc < 2 || $argc > 3 || ($argc == 3 && [lindex $argv 2] ni {"split-issue" "queued-reads" "queued-writes-r1" "queued-writes-r2" "peer-writes" "ordered-dma"})} {
-    error "Expected board directory, output directory and optional split-issue, queued-reads, queued-writes-r1/r2, peer-writes, or ordered-dma"
+if {$argc < 2 || $argc > 3 || ($argc == 3 && [lindex $argv 2] ni {"split-issue" "queued-reads" "queued-writes-r1" "queued-writes-r2" "peer-writes" "ordered-dma" "range-dma"})} {
+    error "Expected board directory, output directory and optional split-issue, queued-reads, queued-writes-r1/r2, peer-writes, ordered-dma, or range-dma"
 }
 set board [file normalize [lindex $argv 0]]
 set results [file normalize [lindex $argv 1]]
@@ -32,7 +32,7 @@ foreach mode {false true} {
                   noc/nocpackage misc/misc caches/cachepackage sockets/csr/esp_noc_csr_pkg
                   sockets/proxy/tile techmap/maps/allmem techmap/inferred/memory_inferred
                   techmap/virtex7/memory_unisim techmap/maps/syncram
-                  sockets/proxy/esp_acc_tlb sockets/proxy/esp_acc_dma} {
+                  sockets/proxy/esp_dma_ranges sockets/proxy/esp_acc_tlb sockets/proxy/esp_acc_dma} {
         read_vhdl $rtl/$file.vhd
     }
     read_vhdl $sim/dma_area_top.vhd
@@ -42,6 +42,8 @@ foreach mode {false true} {
         if {[lindex $argv 2] eq "queued-reads"} {
             set depth [expr {$mode ? 2 : 1}]
             set generics [list disjoint_dma=true split_dma_issue=true disjoint_read_depth=$depth]
+        } elseif {[lindex $argv 2] eq "range-dma"} {
+            set generics [list range_dma=$mode ordered_dma=true split_dma_issue=true disjoint_read_depth=2 disjoint_write_depth=2]
         } elseif {[lindex $argv 2] eq "ordered-dma"} {
             set generics [list ordered_dma=$mode disjoint_dma=true split_dma_issue=true disjoint_read_depth=2 disjoint_write_depth=2]
         } elseif {[lindex $argv 2] eq "peer-writes"} {

@@ -107,7 +107,11 @@ entity esp_acc_tlb is
     dma_address          : out std_logic_vector(GLOB_PHYS_ADDR_BITS - 1 downto 0);
     dma_length           : out std_logic_vector(31 downto 0);
     -- Return to arbitration after dispatching one translated fragment.
-    single_fragment      : in  std_ulogic := '0'
+    single_fragment      : in  std_ulogic := '0';
+    probe_request : in std_ulogic := '0';
+    probe_page : in std_logic_vector(log2xx(tlb_entries)-1 downto 0) := (others => '0');
+    probe_grant : out std_ulogic;
+    probe_base : out std_logic_vector(GLOB_PHYS_ADDR_BITS-1 downto 0)
     );
 
 end esp_acc_tlb;
@@ -212,6 +216,8 @@ begin  -- tlb
     dma_length_int  <= (rd_length(29 downto 0) & "00")
                    when rd_request = '1' else
                    (wr_length(29 downto 0) & "00");
+    probe_grant <= '0';
+    probe_base <= (others => '0');
     dma_tran_start <= '1';
     dma_tran_id <= (others => '0');
     pending_dma_read <= rd_request;
@@ -501,8 +507,12 @@ begin  -- tlb
     end if;
   end process tlb_status_register;
   tlb_rd_address <= chunk_index((log2(tlb_entries) -1) downto 0);
-  tlb_address <= tlb_wr_address when tlb_write = '1' else tlb_rd_address;
-  tlb_enable <= tlb_read or tlb_write;
+  -- Normal translation and page-table writes have priority on the RAM port.
+  probe_grant <= probe_request and not (tlb_read or tlb_write);
+  probe_base <= tlb_dataout;
+  tlb_address <= tlb_wr_address when tlb_write = '1' else
+                 probe_page when probe_request = '1' and tlb_read = '0' else tlb_rd_address;
+  tlb_enable <= tlb_read or tlb_write or probe_request;
 
   -- TLB
   syncram_1: syncram

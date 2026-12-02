@@ -192,6 +192,10 @@ def gen_device_id(
                         ": devid_t := 16#" +
                         acc.device_id +
                         "#;\n")
+            elif "-- <<range_dma_devices>>" in tline:
+                for acc in accelerator_list:
+                    if acc.range_dma:
+                        f.write("    SLD_" + acc.name.upper() + " => true,\n")
             elif tline.find("-- <<ddesc>>") >= 0:
                 for acc in accelerator_list + axi_accelerator_list:
                     desc = acc.desc
@@ -2542,10 +2546,12 @@ def gen_noc_interface(acc, noc_width, template_dir, out_dir, is_axi):
                 f.write("      disjoint_write_depth => " + str(acc.disjoint_write_depth) + ",\n")
             elif "-- <<split_dma_issue>>" in tline:
                 f.write("      split_dma_issue    => " + str(acc.split_dma_issue).lower() + ",\n")
+            elif "-- <<range_dma>>" in tline:
+                f.write("      range_dma          => " + str(acc.range_dma).lower() + ",\n")
             elif "-- <<ordered_dma>>" in tline:
                 f.write("      ordered_dma        => " + str(acc.ordered_dma).lower() + ",\n")
             elif "-- <<dma_bridge_overlap>>" in tline:
-                f.write("      disjoint_dma       => " + str(acc.disjoint_dma or acc.ordered_dma).lower() + ",\n")
+                f.write("      disjoint_dma       => " + str(acc.disjoint_dma or acc.ordered_dma or acc.range_dma).lower() + ",\n")
             elif "-- <<disjoint_dma>>" in tline:
                 f.write("      disjoint_dma       => " + str(acc.disjoint_dma).lower() + ",\n")
             elif "-- <<independent_p2p_write>>" in tline:
@@ -2994,6 +3000,7 @@ for acc in accelerators:
 
         # The accelerator guarantees that concurrent reads and writes touch
         # disjoint physical bytes, including after scatter-gather translation.
+        accd.range_dma = xmlacc.get('range_dma', '0') in ('1', 'true', 'yes')
         accd.ordered_dma = xmlacc.get('ordered_dma', '0') in ('1', 'true', 'yes')
         accd.disjoint_dma = xmlacc.get('disjoint_dma', '0') in ('1', 'true', 'yes')
         accd.disjoint_read_depth = int(xmlacc.get('disjoint_read_depth', '1'))

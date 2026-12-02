@@ -85,6 +85,8 @@ package nocpackage is
   constant DMA_HDR_SIZE_LSB        : natural := 4;
   constant DMA_HDR_SIZE_MSB        : natural := 5;
   constant DMA_HDR_SIZE_VALID_BIT  : natural := 6;
+  -- Bit 4 encodes size on writes. On marked native reads it permits a disjoint AXI read.
+  constant DMA_HDR_RANGE_READ_BIT : natural := 4;
   constant DMA_HDR_ORDERED_READ_BIT : natural := 7;
 
   -- DMA-plane transaction ID, anchored just below the reserved field. Width

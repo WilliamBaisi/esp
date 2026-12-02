@@ -60,7 +60,7 @@ entity esp_acc_dma_tb is
     SG : integer range 0 to 1 := 1;
     DISJOINT : boolean := false;
     SPLIT_ISSUE : boolean := false;
-    ORDERED, ORDER_TEST, PERF_ONLY, CREDIT_TEST : boolean := false;
+    RANGED, ORDERED, ORDER_TEST, PERF_ONLY, CREDIT_TEST : boolean := false;
     PEER_TEST : boolean := false;
     INDEPENDENT_PRODUCER : boolean := true;
     WRITE_DEPTH : integer range 1 to 2 := 1;
@@ -82,7 +82,8 @@ architecture tb of esp_acc_dma_tb is
   constant CHUNK_SHIFT : integer := 12;
   constant CHUNK_BYTES : integer := 2**CHUNK_SHIFT;
   constant FLIT_BYTES  : integer := DMA_NOC_WIDTH / 8;
-  constant EXPECTED_READS : positive := 1 + boolean'pos(READ_DEPTH = 2 and not ORDERED);
+  constant STRICT_ORDERED : boolean := ORDERED and not RANGED;
+  constant EXPECTED_READS : positive := 1 + boolean'pos(READ_DEPTH = 2 and not STRICT_ORDERED);
   constant MAX_OT      : integer := CFG_DMA_MAX_READS;
 
   constant PT_ADDR         : unsigned(31 downto 0) := x"10000000";
@@ -239,7 +240,7 @@ architecture tb of esp_acc_dma_tb is
     generic (multi_ot, accept_two_reads, order_test, check_order, stress_credits : integer);
     port (
       clk, rst             : in std_logic;
-      req_push, rsp_pop, delay_b : in std_logic;
+      req_push, rsp_pop, delay_b, block_b : in std_logic;
       req_data             : in dma_noc_flit_type;
       req_full, rsp_empty  : out std_logic;
       rsp_data             : out dma_noc_flit_type;
@@ -271,6 +272,7 @@ architecture tb of esp_acc_dma_tb is
   signal axi_two, axi_two_seen : std_logic;
   signal measure_writes : std_ulogic := '0';
   signal peak_writes, peak_write_packets, write_packets, retired_writes : natural := 0;
+  signal block_b : std_logic := '0';
   signal axi_two_writes, axi_writes_drained, axi_write_overlap : std_logic;
   signal llc_write_tail : std_ulogic;
   signal axi_write_beat, axi_full, model_full : std_logic;
@@ -298,6 +300,7 @@ begin
 
   dut : entity work.esp_acc_dma
     generic map (
+      range_dma => RANGED,
       ordered_dma => ORDERED,
       independent_p2p_write => INDEPENDENT_PRODUCER,
       disjoint_dma   => DISJOINT,
@@ -443,7 +446,7 @@ begin
     cache_reply <= dma_rcv_data_out;
   end generate;
   coherent_memory: if COH_MODE /= ACC_COH_NONE and not PACKET_LLC generate
-    mem: dma_cache_test_memory generic map (PRIVATE_L2, DISJOINT or ORDERED, READ_DEPTH, boolean'pos(ORDER_TEST))
+    mem: dma_cache_test_memory generic map (PRIVATE_L2, DISJOINT or ORDERED or RANGED, READ_DEPTH, boolean'pos(ORDER_TEST))
       port map (clk, rst, cache_read, cache_write, cache_length, cache_address, cache_ready,
         memory_plain_send, memory_plain_pop, memory_llc_send, memory_llc_pop, plain_tx, llc_tx,
         l2_full, l2_empty, coherent_full, coherent_empty, l2_rx, cache_reply, cache_flush, flushed, llc_write_tail);
@@ -476,11 +479,11 @@ begin
 
     mem: dma_axi_test_memory
       generic map (multi_ot => AXI_OT, accept_two_reads => boolean'pos(AXI_PIPE), order_test => boolean'pos(ORDER_TEST),
-                   check_order => boolean'pos(ORDER_TEST and ORDERED), stress_credits => boolean'pos(CREDIT_TEST))
+                   check_order => boolean'pos(ORDER_TEST and ORDERED and not RANGED) + 2*boolean'pos(ORDER_TEST and RANGED), stress_credits => boolean'pos(CREDIT_TEST))
       port map (clk => clk, rst => rst, req_push => dma_snd_wrreq, rsp_pop => dma_rcv_rdreq,
                 req_data => dma_snd_data_in, req_full => axi_full, rsp_empty => dma_rcv_empty,
                 rsp_data => dma_rcv_data_out, write_beat => axi_write_beat, two_reads => axi_two,
-                delay_b => measure_writes, two_writes => axi_two_writes, writes_drained => axi_writes_drained);
+                delay_b => measure_writes, block_b => block_b, two_writes => axi_two_writes, writes_drained => axi_writes_drained);
     count_writes: process(clk)
     begin
       if rising_edge(clk) then
@@ -1325,7 +1328,7 @@ begin
       ", CFG_DMA_MAX_READS = " & integer'image(MAX_OT) severity note;
 
     if CREDIT_TEST then
-      assert ORDER_TEST and ORDERED and AXI_OT >= 0 severity failure;
+      assert ORDER_TEST and (ORDERED or RANGED) and AXI_OT >= 0 severity failure;
       boot("H5 AXI posted-write credit boundary");
       measure_writes <= '1';
       for i in 0 to 259 loop wr_req("H5 write", 512, 1); end loop;
@@ -1434,6 +1437,62 @@ begin
       wr_req("H4 final single-word overwrite", 515, 1);
       rd_req("H4 whole affected region", n - 1, 10, 4);
       wait_all("H4", 12000);
+      if RANGED then
+        boot("H6 younger write aliases only the later page of a stalled read");
+        n := 500;
+        if SG = 0 then n := n + to_integer(NOSG_DST_OFFSET - NOSG_SRC_OFFSET) / FLIT_BYTES; end if;
+        hold_read <= true;
+        rd_req("H6 fragmented read", n, 267, 3);
+        if SG = 1 then wr_req("H6 later-page alias", 7*CHUNK_BYTES/FLIT_BYTES + 190, 1);
+        else wr_req("H6 later fragment", 702, 1); end if;
+        tick(180);
+        assert w_flits_rx = 0 report "write bypassed an older unresolved read fragment" severity failure;
+        hold_read <= false;
+        wait_all("H6", 50000);
+        rd_req("H6 final word", n+202, 1, 2);
+        wait_all("H6 readback", 5000);
+
+        if AXI_OT >= 0 then
+          boot("H7 disjoint read bypasses held B, partially overlapping read waits");
+          block_b <= '1';
+          wr_req("H7 posted write", 512, 4);
+          for i in 0 to 2000 loop
+            tick(1); exit when w_flits_rx = 4;
+            assert i < 2000 report "H7 no posted write" severity failure;
+          end loop;
+          n := 516;
+          if SG = 0 then n := n + to_integer(NOSG_DST_OFFSET - NOSG_SRC_OFFSET) / FLIT_BYTES; end if;
+          rd_req("H7 adjacent disjoint read", n, 4, 2);
+          wait_all("H7 bypass", 2000);
+          assert axi_writes_drained = '0' and exp_rd = 4 report "missing disjoint AR before B" severity failure;
+          n := 510;
+          if SG = 0 then n := n + to_integer(NOSG_DST_OFFSET - NOSG_SRC_OFFSET) / FLIT_BYTES; end if;
+          rd_req("H7 overlapping read", n, 8, 6);
+          tick(100);
+          -- The SG request may deliver its two disjoint beats on the previous page.
+          assert exp_rd <= 6 report "overlapping data passed held B" severity failure;
+          block_b <= '0';
+          wait_all("H7 final data", 5000);
+
+          boot("H8 read overlaps the older of two posted writes");
+          block_b <= '1';
+          wr_req("H8 older write", 512, 2);
+          wr_req("H8 newer write", 520, 2);
+          for i in 0 to 3000 loop
+            tick(1); exit when w_flits_rx = 4 and axi_two_writes = '1';
+            assert i < 3000 report "H8 missing two outstanding writes" severity failure;
+          end loop;
+          n := 512;
+          if SG = 0 then n := n + to_integer(NOSG_DST_OFFSET - NOSG_SRC_OFFSET) / FLIT_BYTES; end if;
+          rd_req("H8 read older write", n, 2, 2);
+          tick(100);
+          assert exp_rd = 0 report "read bypassed older of two pending writes" severity failure;
+          block_b <= '0';
+          wait_all("H8 older data", 5000);
+          rd_req("H8 read newer write", n + 8, 2, 2);
+          wait_all("H8 newer data", 5000);
+        end if;
+      end if;
       assert errors = 0 report "ordered DMA data or lifecycle mismatch" severity failure;
       report "ORDERED DMA TB PASSED";
       done <= true; wait;
@@ -1628,7 +1687,7 @@ begin
       rd_req("T2", 0, 16, 1);
       rd_req("T2", 100, 16, 2);
       wait_all("T2", 5000);
-      if not ORDERED and ((MAX_OT > 1 and not DISJOINT) or (DISJOINT and READ_DEPTH = 2)) then
+      if not STRICT_ORDERED and ((MAX_OT > 1 and not DISJOINT) or (DISJOINT and READ_DEPTH = 2)) then
         n := 2;
       else
         n := 1;
@@ -1782,12 +1841,12 @@ begin
     wait_all("D1", 3000, 0);
     report "D1 paired transfer cycles = " & integer'image((now - started) / (10 ns));
     tick(20);
-    if DISJOINT and not ORDERED and not VIA_L2 and AXI_OT /= 0 and overlap_cycles = 0 then
+    if DISJOINT and not STRICT_ORDERED and not VIA_L2 and AXI_OT /= 0 and overlap_cycles = 0 then
       err("D1: serialized payloads");
     elsif not DISJOINT and overlap_cycles /= 0 then
       err("D1: legacy socket unexpectedly overlapped");
     end if;
-    if DISJOINT and not ORDERED and VIA_L2 and not (write_during_read and read_during_write) then
+    if DISJOINT and not STRICT_ORDERED and VIA_L2 and not (write_during_read and read_during_write) then
       err("D1: private-cache input and output transfers did not interleave");
     end if;
     report "D1 simultaneous payload cycles = " & integer'image(overlap_cycles);
@@ -1805,7 +1864,7 @@ begin
         -- interleave both streams without coincident beats on a free-running sink.
         hold_write <= true;
         n := overlap_cycles;
-        align_read <= not ORDERED or READ_DEPTH = 2;
+        align_read <= not STRICT_ORDERED or READ_DEPTH = 2;
         rd_req("C0", 4, 1, 3);
         for i in 0 to 4000 loop
           wait until rising_edge(clk);
@@ -1816,7 +1875,7 @@ begin
         hold_write <= false;
         wait_all("C0 aligned transfer", 5000);
         align_read <= false;
-        if (not ORDERED or READ_DEPTH = 2) and overlap_cycles = n then err("C0: no simultaneous payload transfer"); end if;
+        if (not STRICT_ORDERED or READ_DEPTH = 2) and overlap_cycles = n then err("C0: no simultaneous payload transfer"); end if;
         verdict("C0 simultaneous coherent payload", e0);
 
         e0 := errors;
@@ -1834,9 +1893,9 @@ begin
         acc_done <= '0';
         for i in 0 to 30000 loop
           wait until rising_edge(clk);
-          exit when w_flits_rx = w_flits_exp or (ORDERED and (not VIA_L2 or READ_DEPTH = 1) and i = 128);
+          exit when w_flits_rx = w_flits_exp or (STRICT_ORDERED and (not VIA_L2 or READ_DEPTH = 1) and i = 128);
         end loop;
-        if ORDERED and (not VIA_L2 or READ_DEPTH = 1) then
+        if STRICT_ORDERED and (not VIA_L2 or READ_DEPTH = 1) then
           if w_flits_rx /= n then err("C2: write passed an uncaptured read fragment"); end if;
         elsif exp_rd = exp_wr or w_flits_rx /= w_flits_exp then err("C2 stalled reader blocked writer"); end if;
         if bank(STATUS_REG)(STATUS_BIT_DONE) = '1' then err("C2 premature DONE"); end if;
@@ -1946,15 +2005,15 @@ begin
       acc_done <= '0';
       for i in 0 to 300 loop
         wait until rising_edge(clk);
-        exit when bufdin_valid = '1' and (bufdout_ready = '1' or (ORDERED and READ_DEPTH = 1));
+        exit when bufdin_valid = '1' and (bufdout_ready = '1' or (STRICT_ORDERED and READ_DEPTH = 1));
       end loop;
       if (bufdin_valid and bufdin_last) /= '1' or
-         ((not ORDERED or READ_DEPTH = 2) and bufdout_ready /= '1') then err("D2: missing held tails"); end if;
+         ((not STRICT_ORDERED or READ_DEPTH = 2) and bufdout_ready /= '1') then err("D2: missing held tails"); end if;
       if bank(STATUS_REG)(STATUS_BIT_DONE) = '1' then err("D2: premature DONE"); end if;
       hold_read <= false;
       hold_write <= false;
       wait_all("D2", 300);
-      if paired_tails /= boolean'pos(not ORDERED or READ_DEPTH = 2) then err("D2: wrong tail overlap"); end if;
+      if paired_tails /= boolean'pos(not STRICT_ORDERED or READ_DEPTH = 2) then err("D2: wrong tail overlap"); end if;
       if bank(STATUS_REG)(STATUS_BIT_DONE) /= '1' then err("D2: DONE missing after drain"); end if;
       verdict("D2", e0);
 
@@ -1965,9 +2024,9 @@ begin
       issue_pair(500, 550, 2000, 650);
       for i in 0 to 8000 loop
         wait until rising_edge(clk);
-        exit when w_flits_rx = 650 or (ORDERED and i = 128);
+        exit when w_flits_rx = 650 or (STRICT_ORDERED and i = 128);
       end loop;
-      if ORDERED then
+      if STRICT_ORDERED then
         if w_flits_rx /= 0 then err("D3: write passed a fragmented stalled read"); end if;
       elsif w_flits_rx /= 650 or exp_rd /= 0 then err("D3: stalled reader blocked writer"); end if;
       hold_read <= false;
@@ -2011,7 +2070,7 @@ begin
         wait until rising_edge(clk);
         exit when exp_rd /= 0;
       end loop;
-      if ORDERED then
+      if STRICT_ORDERED then
         if exp_rd = 0 or w_flits_rx /= 600 then err("D5: read failed to follow the entire write"); end if;
       elsif exp_rd = 0 or w_flits_rx >= 600 then err("D5: read waited for the entire write descriptor"); end if;
       wait_all("D5", 5000);
@@ -2050,7 +2109,7 @@ begin
       end loop;
       n := (now - started) / (10 ns);
       report "D6 write tail to read header cycles = " & integer'image(n);
-      if SPLIT_ISSUE and not ORDERED and n > 2 then err("D6: next translation was not ready"); end if;
+      if SPLIT_ISSUE and not STRICT_ORDERED and n > 2 then err("D6: next translation was not ready"); end if;
       wait_all("D6", 1000);
       verdict("D6", e0);
     end if;
@@ -2097,9 +2156,9 @@ begin
           tick(1);
           if rd_grant = '1' then err("Q2: overwrote a live descriptor"); exit; end if;
           exit when (w_flits_rx = w_flits_exp and bufdin_valid = '1') or
-                    (ORDERED and COH_MODE /= ACC_COH_NONE and not VIA_L2 and i = 160);
+                    (STRICT_ORDERED and COH_MODE /= ACC_COH_NONE and not VIA_L2 and i = 160);
         end loop;
-        if ORDERED and COH_MODE /= ACC_COH_NONE and not VIA_L2 then
+        if STRICT_ORDERED and COH_MODE /= ACC_COH_NONE and not VIA_L2 then
           if exp_rd /= 0 or w_flits_rx /= 0 then err("Q2: write passed the uncaptured LLC fragment"); end if;
         elsif exp_rd /= 0 or w_flits_rx /= w_flits_exp then err("Q2: stalled IP blocked writer"); end if;
         hold_read <= false;

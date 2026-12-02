@@ -355,6 +355,7 @@ begin
   -- DMA controller for NoC
   esp_acc_dma_1 : esp_acc_dma
     generic map (
+      -- <<range_dma>>
       -- <<ordered_dma>>
       -- <<independent_p2p_write>>
       -- <<split_dma_issue>>

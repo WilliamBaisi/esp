@@ -66,7 +66,8 @@ entity esp_acc_dma is
     disjoint_read_depth : integer range 1 to 2                := 1;
     disjoint_write_depth : integer range 1 to 2               := 1;
     independent_p2p_write : boolean                          := true;
-    ordered_dma        : boolean                              := false);
+    ordered_dma        : boolean                              := false;
+    range_dma          : boolean                              := false);
   port (
     rst           : in  std_ulogic;
     clk           : in  std_ulogic;
@@ -156,7 +157,7 @@ architecture rtl of esp_acc_dma is
   end record;
   constant empty_descriptor : dma_descriptor :=
     ('0', (others => '0'), (others => '0'), (others => '0'));
-  constant DESCRIPTOR_DMA : boolean := disjoint_dma or ordered_dma;
+  constant DESCRIPTOR_DMA : boolean := disjoint_dma or ordered_dma or range_dma;
   constant SPLIT_ISSUE_ENABLED : boolean := DESCRIPTOR_DMA and split_dma_issue;
   constant QUEUED_READS : boolean := DESCRIPTOR_DMA and disjoint_read_depth = 2;
   signal any_reads, read_space, read_eligible, capture_read, capture_write : std_ulogic;
@@ -181,6 +182,10 @@ architecture rtl of esp_acc_dma is
   signal accept_read, accept_write, prefer_write : std_ulogic;
   signal read_sent, read_retired, write_retired : std_ulogic;
   signal allow_read, allow_write, final_read_capture : std_ulogic;
+  signal range_issue_slot, range_reply_slot : natural range 0 to disjoint_read_depth-1;
+  signal probe_request, probe_grant : std_ulogic;
+  signal probe_page : std_logic_vector(log2xx(tlb_entries)-1 downto 0);
+  signal probe_base : std_logic_vector(GLOB_PHYS_ADDR_BITS-1 downto 0);
   signal issue_read, issue_write, legacy_rd_grant, legacy_wr_grant : std_ulogic;
 
   -- A long write may occupy the shared request FIFO only until the next
@@ -710,7 +715,7 @@ begin  -- rtl
 
   -- The data slots supply capacity/backpressure. This FIFO records only their
   -- relative acceptance order. On a double grant the read precedes the write.
-  ordered_issue: if ordered_dma generate
+  ordered_issue: if ordered_dma and not range_dma generate
     constant depth : positive := disjoint_read_depth + disjoint_write_depth;
     signal directions : std_logic_vector(0 to depth - 1);
     signal head, tail : natural range 0 to depth - 1;
@@ -743,7 +748,25 @@ begin  -- rtl
       end if;
     end process;
   end generate;
-  unordered_issue: if not ordered_dma generate
+  range_issue: if range_dma and tlb_entries > 0 generate
+    scoreboard: entity work.esp_dma_ranges
+      generic map (reads => disjoint_read_depth, writes => disjoint_write_depth,
+                   scatter_gather => scatter_gather, tlb_entries => tlb_entries)
+      port map (clk => clk, rst => rst, grant_read => accept_read, grant_write => accept_write,
+                rd_index => rd_index, rd_length => rd_length, wr_index => wr_index, wr_length => wr_length,
+                src_offset => bankreg(SRC_OFFSET_REG), dst_offset => bankreg(DST_OFFSET_REG),
+                chunk_shift => bankreg(PT_SHIFT_REG)(4 downto 0),
+                issue_slot => range_issue_slot, reply_slot => range_reply_slot,
+                read_captured => final_read_capture, write_posted => final_write_beat,
+                probe_request => probe_request, probe_page => probe_page,
+                probe_grant => probe_grant, probe_base => probe_base,
+                allow_read => allow_read, allow_write => allow_write);
+  end generate;
+  no_probe: if not range_dma or tlb_entries = 0 generate
+    probe_request <= '0';
+    probe_page <= (others => '0');
+  end generate;
+  unordered_issue: if (not ordered_dma and not range_dma) or (range_dma and tlb_entries = 0) generate
     allow_read <= '1';
     allow_write <= '1';
   end generate;
@@ -848,6 +871,8 @@ begin  -- rtl
     any_reads <= read_desc.valid;
     read_space <= not read_desc.valid;
     read_eligible <= read_desc.valid when read_reply = no_reply else '0';
+    range_issue_slot <= 0;
+    range_reply_slot <= 0;
     slot_wire_id <= (others => '0');
     queue_valid <= '0';
     queue_last <= '0';
@@ -909,6 +934,8 @@ begin  -- rtl
     read_space <= not descriptors(allocated).valid or retire when allocated = oldest else
                   not descriptors(allocated).valid;
     read_eligible <= descriptors(issuing).valid and not pending(issuing);
+    range_issue_slot <= issuing;
+    range_reply_slot <= incoming;
     slot_wire_id <= std_logic_vector(to_unsigned(issuing, DMA_TRAN_ID_WIDTH));
     read_reply <= no_reply;
     read_tag <= (others => '0');
@@ -1079,6 +1106,8 @@ begin  -- rtl
         dma_tran_start       => dma_tran_start,
         dma_tran_header_sent => dma_tran_header_sent,
         single_fragment      => disjoint_mode,
+        probe_request => probe_request, probe_page => probe_page,
+        probe_grant => probe_grant, probe_base => probe_base,
         dma_tran_done        => dma_tran_done,
         dma_tran_id          => dma_tran_id,
         dma_tran_done_id     => dma_tran_done_id,
@@ -1328,7 +1357,10 @@ begin  -- rtl
 
     header_v := (others => '0');
     memory_reserved := hprot;
-    if ordered_dma and msg_type = DMA_TO_DEV then memory_reserved(DMA_HDR_ORDERED_READ_BIT) := '1'; end if;
+    if (ordered_dma or range_dma) and msg_type = DMA_TO_DEV then
+      memory_reserved(DMA_HDR_ORDERED_READ_BIT) := '1';
+      if range_dma then memory_reserved(DMA_HDR_RANGE_READ_BIT) := '1'; end if;
+    end if;
     header_v := create_header(DMA_NOC_FLIT_SIZE, local_y, local_x, mem_y, mem_x, msg_type, memory_reserved);
     -- Coherent headers keep their protocol-defined reserved bits.
     if msg_type = DMA_TO_DEV or msg_type = DMA_FROM_DEV then

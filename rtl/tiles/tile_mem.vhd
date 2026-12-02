@@ -112,6 +112,16 @@ end;
 
 architecture rtl of tile_mem is
 
+  -- The optional AW range comparators are shared by native DMA clients of
+  -- this memory tile. Omit them if no instantiated accelerator requests them.
+  function native_range_check return integer is
+  begin
+    for i in tile_device'range loop
+      if tile_type(i) = 2 and range_dma_devices(tile_device(i)) then return 1; end if;
+    end loop;
+    return 0;
+  end function;
+
   -- Tile synchronous reset
   signal rst : std_ulogic;
 
@@ -750,7 +760,8 @@ begin
         narrow_noc  		=> 0,
         cacheline   		=> CFG_DLINE,	
 		this_coh_flit_size  => COH_NOC_FLIT_SIZE,
-		dma_multi_ot        => DMA_MULTI_OT_EN)
+		dma_multi_ot        => DMA_MULTI_OT_EN,
+        dma_range_check     => native_range_check)
       port map (
         ACLK  		=> tile_clk,
         ARESETn 	=> rst,
@@ -910,7 +921,8 @@ begin
         narrow_noc  		=> 0,
         cacheline   		=> CFG_DLINE,
 		this_coh_flit_size  => ARCH_NOC_FLIT_SIZE,
-		dma_multi_ot        => DMA_MULTI_OT_EN)
+		dma_multi_ot        => DMA_MULTI_OT_EN,
+        dma_range_check     => native_range_check)
       port map (
         ACLK  		=> tile_clk,
         ARESETn 	=> rst,

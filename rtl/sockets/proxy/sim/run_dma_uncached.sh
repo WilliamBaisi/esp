@@ -39,7 +39,7 @@ vcom -quiet -93 "$socgen/esp_global.vhd" "$rtl"/misc/stdlib/{version,stdlib,conf
     "$rtl/sockets/csr/esp_noc_csr_pkg.vhd" "$rtl/sockets/proxy/tile.vhd"
 vcom -quiet -93 "$rtl/techmap/maps/allmem.vhd" "$rtl/techmap/inferred/memory_inferred.vhd" \
     "$rtl/techmap/virtex7/memory_unisim.vhd" "$rtl/techmap/maps/syncram.vhd" \
-    "$rtl/sockets/proxy/esp_acc_tlb.vhd" "$rtl/sockets/proxy/esp_acc_dma.vhd"
+    "$rtl/sockets/proxy/esp_dma_ranges.vhd" "$rtl/sockets/proxy/esp_acc_tlb.vhd" "$rtl/sockets/proxy/esp_acc_dma.vhd"
 vlog -quiet -sv "$socgen/esp_global_sv.sv" "$rtl/sockets/proxy/noc2aximst-pkg.sv" "$rtl/sockets/proxy/noc2aximst.sv"
 bash "$sim/run_tlb_tb.sh" "$PWD" 2>&1 | tee tlb.log
 DISJOINT_READ_DEPTH=2 DISJOINT_WRITE_DEPTH=2 SPLIT_DMA_ISSUE=true \

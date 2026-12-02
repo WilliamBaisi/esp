@@ -39,6 +39,10 @@ package sld_devices is
   constant SLD_EXTMEM_LINK : devid_t := 16#026#;
   constant SLD_IO_LINK : devid_t := 16#027#;
   -- <<devid>>
+  type device_flags is array (devid_t) of boolean;
+  constant range_dma_devices : device_flags := (
+    -- <<range_dma_devices>>
+    others => false);
 
   constant VENDOR_SIFIVE : vendor_t := 16#EC#;
 

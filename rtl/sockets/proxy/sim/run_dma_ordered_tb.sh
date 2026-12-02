@@ -6,6 +6,13 @@ tests=$(cd -- "$(dirname -- "$0")" && pwd)
 cd -- "${1:?Expected a compiled ESP simulation directory}"
 vcom -quiet -93 "$tests/esp_acc_dma_tb.vhd"
 vlog -quiet -sv "$tests/dma_axi_test_memory.sv"
+if [[ ${RANGE_DMA:-false} == true && ${2:-} != --slm ]]; then
+    vcom -quiet -93 "$tests/esp_dma_ranges_tb.vhd"
+    vsim -c -quiet -t 1ps work.esp_dma_ranges_tb -do 'onbreak {quit -code 1}; run -all; quit -f' > range-scoreboard.log
+    grep -q 'DMA RANGE SCOREBOARD PASSED' range-scoreboard.log && grep -q 'Errors: 0,' range-scoreboard.log || {
+        tail -15 range-scoreboard.log; exit 1;
+    }
+fi
 fixture=
 tops=(work.esp_acc_dma_tb)
 opts=()
@@ -31,10 +38,15 @@ run_case() {
         credit) extra+=(-gCREDIT_TEST=true); marker="ORDERED CREDIT TB PASSED" ;;
         compare) extra+=(-gPERF_ONLY=true); marker="DISJOINT COMPARISON PASSED" ;;
     esac
+    local ranged=false label=$fixture
+    if [[ ${RANGE_DMA:-false} == true ]]; then
+        label="range-$fixture"
+        if [[ $ordered == true ]]; then ranged=true; fi
+    fi
     local disjoint=false
     if [[ $ordered == false ]]; then disjoint=true; fi
-    local log="order-${fixture}${test}-sg${sg}-coh${mode}-axi${axi}-l2${l2}-r${reads}w${writes}-split${split}-ordered${ordered}.log"
-    vsim -c -quiet -t 1ps "${opts[@]}" "${extra[@]}" -gORDER_TEST=true -gORDERED="$ordered" \
+    local log="order-${label}${test}-sg${sg}-coh${mode}-axi${axi}-l2${l2}-r${reads}w${writes}-split${split}-ordered${ordered}.log"
+    vsim -c -quiet -t 1ps "${opts[@]}" "${extra[@]}" -gORDER_TEST=true -gRANGED="$ranged" -gORDERED="$ordered" \
         -gDISJOINT="$disjoint" -gSPLIT_ISSUE="$split" -gREAD_DEPTH="$reads" -gWRITE_DEPTH="$writes" \
         -gSG="$sg" -gCOH_MODE="$mode" -gAXI_OT="$axi" -gPRIVATE_L2="$l2" "${tops[@]}" \
         -do 'onbreak {quit -code 1}; run -all; quit -f' > "$log" || { tail -18 "$log"; return 1; }

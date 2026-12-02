@@ -27,7 +27,9 @@ socketgen=$PWD/socketgen
 acc=tech/acc/p2pprobe_rtl
 mkdir -p "$socgen" "$socketgen" "$acc/p2pprobe_rtl_basic_dma64" tech/sccs axi
 cp "$testdir/endpoint.xml" "$acc/p2pprobe_rtl.xml"
-if [[ ${ORDERED_DMA:-false} == true ]]; then
+if [[ ${RANGE_DMA:-false} == true ]]; then
+    sed -i 's/disjoint_dma="1"/range_dma="1"/' "$acc/p2pprobe_rtl.xml"
+elif [[ ${ORDERED_DMA:-false} == true ]]; then
     sed -i 's/disjoint_dma="1"/ordered_dma="1"/' "$acc/p2pprobe_rtl.xml"
 fi
 cp "$repo/socs/$board/"{Makefile,top.vhd} board/
@@ -55,7 +57,7 @@ vcom -quiet -93 "$socgen/esp_global.vhd" "$rtl"/misc/stdlib/{version,stdlib,conf
     "$rtl/sockets/csr/esp_noc_csr_pkg.vhd" "$rtl/sockets/proxy/tile.vhd"
 vcom -quiet -93 "$rtl/techmap/maps/allmem.vhd" "$rtl/techmap/inferred/memory_inferred.vhd" \
     "$rtl/techmap/virtex7/memory_unisim.vhd" "$rtl/techmap/maps/syncram.vhd" \
-    "$rtl/sockets/proxy/esp_acc_tlb.vhd" "$rtl/sockets/proxy/esp_acc_dma.vhd" \
+    "$rtl/sockets/proxy/esp_dma_ranges.vhd" "$rtl/sockets/proxy/esp_acc_tlb.vhd" "$rtl/sockets/proxy/esp_acc_dma.vhd" \
     "$rtl/cores/leon3/leon3.vhd" "$socgen/../grlib/grlib_config.vhd" "$socgen/socmap.vhd" \
     "$rtl/caches/gencaches.vhd" "$socketgen/caches.vhd" "$rtl/noc/fifo.vhd" "$rtl/caches/l2_acc_wrapper.vhd"
 vlog -quiet -sv +define+FPGA_CACHE_MEM+STATS_ENABLE +incdir+"$socgen" \

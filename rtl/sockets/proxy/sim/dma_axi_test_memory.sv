@@ -9,7 +9,7 @@ module dma_axi_test_memory
     import noc2aximst_pkg::*;
 #(parameter int multi_ot = 1, parameter int accept_two_reads = 0, parameter int order_test = 0,
   parameter int check_order = 0, parameter int stress_credits = 0) (
-    input  logic clk, rst, req_push, rsp_pop, delay_b,
+    input  logic clk, rst, req_push, rsp_pop, delay_b, block_b,
     input  logic [DMA_NOC_FLIT_SIZE-1:0] req_data,
     output logic req_full, rsp_empty,
     output logic [DMA_NOC_FLIT_SIZE-1:0] rsp_data,
@@ -77,7 +77,7 @@ module dma_axi_test_memory
     int unsigned unblock_cycle;
     logic [1:0] response_id[RESPONSE_DEPTH];
     wire aw_ready = write_left == 0 && aw_count - b_count < (delay_b ? RESPONSE_DEPTH : 1);
-    assign b_valid = b_count != wlast_count && cycle >= release_cycle[b_count % RESPONSE_DEPTH] &&
+    assign b_valid = !block_b && b_count != wlast_count && cycle >= release_cycle[b_count % RESPONSE_DEPTH] &&
                      (!stress_credits || (unblock_cycle != 0 && cycle >= unblock_cycle));
     assign b_id = response_id[b_count % RESPONSE_DEPTH];
     assign two_writes = aw_count - b_count == 2;
@@ -86,7 +86,7 @@ module dma_axi_test_memory
     wire w_ready = write_left != 0;
     assign write_beat = w_valid && w_ready;
 
-    noc2aximst #(.dma_multi_ot(multi_ot), .this_coh_flit_size(COH_NOC_WIDTH + 2)) proxy (
+    noc2aximst #(.dma_multi_ot(multi_ot), .dma_range_check(1), .this_coh_flit_size(COH_NOC_WIDTH + 2)) proxy (
         .ACLK(clk), .ARESETn(rst), .local_x('0), .local_y('0),
         .coherence_req_empty(1'b1), .coherence_req_data_out('0), .coherence_rsp_snd_full(1'b0),
         .dma_rcv_empty(req_wr == req_rd), .dma_rcv_data_out(requests[req_rd % DEPTH]),
@@ -142,7 +142,14 @@ module dma_axi_test_memory
                 read_addr <= read_addr + 8;
                 read_left <= read_left - 1;
             end
-            if (check_order && ar_valid)
+            if (check_order == 2 && ar_valid) begin
+                for (int i = b_count; i < aw_count; i++) begin
+                    assert (64'(ar_addr) + (int'(ar_len)+1)*8 <= posted_addr[i % RESPONSE_DEPTH] ||
+                            64'(posted_addr[i % RESPONSE_DEPTH]) + posted_beats[i % RESPONSE_DEPTH]*8 <= ar_addr)
+                        else $fatal(1, "overlapping AR before older B");
+                end
+            end
+            if (check_order == 1 && ar_valid)
                 assert (aw_count == b_count) else $fatal(1, "ordered AR before older B");
             if (ar_valid && ar_ready) begin
                 if (read_left == 0) begin

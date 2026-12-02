@@ -21,7 +21,8 @@ module noc2aximst #(
     parameter integer narrow_noc         = 0,
     parameter integer cacheline          = 4,
     parameter integer this_coh_flit_size = 34,
-    parameter integer dma_multi_ot       = 0    //Enable multiple outstanding DMA reads
+    parameter integer dma_multi_ot       = 0,   // Enable multiple outstanding DMA reads
+    parameter integer dma_range_check    = 0
 ) (
     input logic                               ARESETn,
     input logic                               ACLK,
@@ -275,6 +276,19 @@ module noc2aximst #(
     wire                                      aw_credit = !(&pending_writes);
     wire                                      ordered_read_head = dma_head_msg == DMA_TO_DEV &&
         pad_dma_rcv_data_out[DMA_HDR_RESERVED_LSB + DMA_HDR_ORDERED_READ_BIT];
+    // Bit 4 has a separate meaning on write packets. Both qualifiers are
+    // required before this read may pass a disjoint posted write.
+    wire ranged_read_head = (dma_range_check != 0) && ordered_read_head &&
+        pad_dma_rcv_data_out[DMA_HDR_RESERVED_LSB + DMA_HDR_SIZE_LSB];
+    logic ranged_packet;
+    logic [GLOB_PHYS_ADDR_BITS-1:0] posted_low, posted_high;
+    wire [GLOB_PHYS_ADDR_BITS:0] aw_last = {1'b0, AW_ADDR} +
+        (((GLOB_PHYS_ADDR_BITS+1)'(AW_LEN) + 1'b1) << AW_SIZE) - 1'b1;
+    localparam int END_BITS = (GLOB_PHYS_ADDR_BITS > 32 ? GLOB_PHYS_ADDR_BITS : 32) + 8;
+    wire [END_BITS-1:0] read_last = END_BITS'(cs.ar_addr) +
+        (END_BITS'(dma_rcv_data_out[31:0]) << DMA_AXI_SIZE) - 1'b1;
+    wire read_disjoint = dma_rcv_data_out[31:0] != 0 && !(|read_last[END_BITS-1:GLOB_PHYS_ADDR_BITS]) &&
+        (cs.ar_addr > posted_high || read_last < posted_low);
     wire                                      aw_hs = AW_VALID & AW_READY;
     wire                                      b_hs = B_VALID & B_READY;
 
@@ -348,7 +362,7 @@ module noc2aximst #(
                     next_state    = RECEIVE_ADDRESS;
                 end else if (dma_rcv_empty == 1'b0 &&
                              (!dma_head_is_read || ctx_alloc_avail) &&
-                             (!ordered_read_head || pending_writes == '0) &&
+                             (!ordered_read_head || ranged_read_head || pending_writes == '0) &&
                              (!MULTI_OT || coherence_req_empty)) begin
                     // ctx_alloc_avail gates reads only (writes never allocate
                     // a context, so gating them too would stall for no reason).
@@ -594,7 +608,9 @@ module noc2aximst #(
             end
 
             DMA_RECEIVE_READ_LENGTH: begin
-                if (dma_rcv_empty == 1'b0) begin
+                // Both the address and full packet length are now available.
+                // No new AW can issue until every AR of this packet is sent.
+                if (!dma_rcv_empty && (!ranged_packet || pending_writes == '0 || read_disjoint)) begin
                     dma_rcv_rdreq   = 1'b1;
                     ns.count        = dma_rcv_data_out[31:0] - 1;
                     // Multi-OT: ceil(beats/256) bursts and the final burst's
@@ -645,7 +661,7 @@ module noc2aximst #(
                         end else next_state = DMA_SEND_DATA;
                         ns.ar_valid = 1'b0;
                     end
-                end else if (pending_writes == '0) begin
+                end else if (pending_writes == '0 || ranged_packet) begin
                     // Hand the fabric every burst before returning to
                     // RECEIVE_HEADER, so no other request's AR can interleave.
                     // Every AR shares one id: the first uses the free slot,
@@ -1121,6 +1137,31 @@ module noc2aximst #(
     assign W_DATA   = w_data_comb;
     assign W_STRB   = w_strb_comb;
     assign B_READY  = 1'b1;
+
+    // Cover every AW that could still be visible to this proxy. Retain a
+    // conservative envelope while responses drain. With just one old B on
+    // the same edge as a new AW, the new burst starts a fresh envelope.
+    always_ff @(posedge ACLK or negedge ARESETn) begin
+        if (!ARESETn) begin
+            ranged_packet <= 1'b0;
+            posted_low <= '0;
+            posted_high <= '0;
+        end else begin
+            if (sample_dma_header) ranged_packet <= ranged_read_head;
+            if (aw_hs) begin
+                if (aw_last[GLOB_PHYS_ADDR_BITS]) begin
+                    posted_low <= '0;
+                    posted_high <= '1;
+                end else if (pending_writes == 0 || (pending_writes == 1 && b_hs)) begin
+                    posted_low <= AW_ADDR;
+                    posted_high <= aw_last[GLOB_PHYS_ADDR_BITS-1:0];
+                end else begin
+                    if (AW_ADDR < posted_low) posted_low <= AW_ADDR;
+                    if (aw_last > posted_high) posted_high <= aw_last[GLOB_PHYS_ADDR_BITS-1:0];
+                end
+            end
+        end
+    end
 
     // Posted-write counter (RAW fix, see declaration). ++ on AW, -- on B;
     // simultaneous AW+B nets to zero. Coherence writes also wait for theirs

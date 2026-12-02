@@ -41,7 +41,7 @@ run_case() {
   fi
   if [[ "$packet" == true ]]; then log="dma_tb_routing_coh${coh}.log"; fi
   if [[ "$pipe" == true ]]; then log="dma_tb_sg${sg}_pipelined_axi${proxy}.log"; fi
-  if [[ "$mode" == true ]]; then sim_opts+=(-gORDERED="${ORDERED_DMA:-false}"); fi
+  if [[ "$mode" == true ]]; then sim_opts+=(-gORDERED="${ORDERED_DMA:-false}" -gRANGED="${RANGE_DMA:-false}"); fi
   vsim -c -quiet -t 1ps -gAXI_PIPE="$pipe" -gPACKET_LLC="$packet" "${sim_opts[@]}" -gWRITE_DEPTH="${DISJOINT_WRITE_DEPTH:-1}" -gREAD_DEPTH="${DISJOINT_READ_DEPTH:-1}" -gSPLIT_ISSUE="${SPLIT_DMA_ISSUE:-false}" -gSG="$sg" -gDISJOINT="$mode" -gAXI_OT="$proxy" -gCOH_MODE="$coh" -gPRIVATE_L2="$private" "${tops[@]}" -do "run -all; quit -f" | tee "$log"
   grep -q "TB PASSED" "$log"
 }
@@ -73,7 +73,7 @@ for sg in 1 0; do
     opts=(); tops=(work.esp_acc_dma_tb)
     if [[ $coh != 0 ]]; then opts+=(-voptargs=-O0); tops+=(work.glbl); fi
     log="dma_peer_sg${sg}_coh${coh}_l2_${private}.log"
-    vsim -c -quiet -t 1ps "${opts[@]}" -gORDERED="${ORDERED_DMA:-false}" -gPEER_TEST=true -gSG="$sg" -gDISJOINT=true \
+    vsim -c -quiet -t 1ps "${opts[@]}" -gORDERED="${ORDERED_DMA:-false}" -gRANGED="${RANGE_DMA:-false}" -gPEER_TEST=true -gSG="$sg" -gDISJOINT=true \
       -gSPLIT_ISSUE="${SPLIT_DMA_ISSUE:-false}" -gREAD_DEPTH="${DISJOINT_READ_DEPTH:-1}" \
       -gWRITE_DEPTH="${DISJOINT_WRITE_DEPTH:-1}" -gCOH_MODE="$coh" -gPRIVATE_L2="$private" \
       "${tops[@]}" -do 'run -all; quit -f' | tee "$log"
